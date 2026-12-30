@@ -31,11 +31,26 @@ std::ofstream create(const fs::path& path) {
 }
 
 void atomic_write(const fs::path& path, const std::string& bytes) {
-    auto tmp = path.string() + ".tmp";
-    auto out = create(tmp);
-    out << bytes;
-    out.close();
-    sync_file(tmp);
+    auto tmp = path.string() + ".tmp.XXXXXX";
+    int fd = ::mkstemp(tmp.data());
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), path.string());
+    size_t written = 0;
+    while (written < bytes.size()) {
+        auto count = ::write(fd, bytes.data() + written, bytes.size() - written);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        written += count;
+    }
+    bool failed = written != bytes.size() || ::fsync(fd) < 0;
+    auto error = errno;
+    if (::close(fd) < 0 && !failed) {
+        error = errno;
+        failed = true;
+    }
+    if (failed) {
+        ::unlink(tmp.c_str());
+        throw std::system_error(error, std::generic_category(), path.string());
+    }
     fs::rename(tmp, path);
     sync_file(path.parent_path());
 }
@@ -116,7 +131,7 @@ fs::path file_for(const fs::path& dir, Number first, const char* suffix) {
 }
 
 void scan(const fs::path& dir, const Header& header, Number first, Number last,
-          const Visitor& visit, bool complete = true) {
+          const Visitor& visit, bool complete = true, std::string* rebuilt = nullptr) {
     auto path = file_for(dir, first, ".bin");
     auto end = fs::file_size(path);
     std::ifstream in(path, std::ios::binary), index(file_for(dir, first, ".idx"), std::ios::binary);
@@ -130,15 +145,19 @@ void scan(const fs::path& dir, const Header& header, Number first, Number last,
             msg = decode_record(read_frame(in, end));
             require(msg.record == n, "non-contiguous record");
             auto expected = index_entry(msg, offset);
-            std::string actual(expected.size(), '\0');
-            require(index.read(actual.data(), actual.size()) && actual == expected, "bad index");
+            if (rebuilt) {
+                rebuilt->append(expected);
+            } else {
+                std::string actual(expected.size(), '\0');
+                require(index.read(actual.data(), actual.size()) && actual == expected, "bad index");
+            }
         } catch (const std::exception& error) {
             throw std::runtime_error("record=" + std::to_string(n) + " offset=" +
                                      std::to_string(offset) + " " + error.what());
         }
         if (visit) visit(header, msg);
     }
-    if (complete) require(in.peek() == EOF && index.peek() == EOF, "unexpected segment tail");
+    if (complete) require(in.peek() == EOF && (rebuilt || index.peek() == EOF), "unexpected segment tail");
 }
 
 void save_status(const fs::path& dir, const Header& header, Number first, Number last,
@@ -165,6 +184,15 @@ json::object load_status(const fs::path& path) {
     info.erase("crc32c");
     require(crc(json::serialize(info)) == checksum, "manifest CRC32C mismatch");
     return info;
+}
+
+void check_status(const json::object& info, const Header& header, Number first) {
+    auto verified = info.at("verified").as_int64();
+    auto last = info.at("last").as_int64();
+    require(info.at("first") == first && first <= last && last < std::numeric_limits<Number>::max()
+            && verified >= 0 && verified <= last
+            && verified == std::min(info.at("durable").as_int64(), info.at("processed").as_int64())
+            && metadata(header) == metadata(parse_header(info)), "invalid manifest range or identity");
 }
 
 } // namespace
@@ -259,13 +287,88 @@ void read_recording(const fs::path& dir, const Visitor& visit) {
         auto info = load_status(path);
         auto verified = info.at("verified").as_int64();
         auto last = info.at("last").as_int64();
-        require(info.at("first") == first && first <= last && verified <= last &&
-                verified == std::min(info.at("durable").as_int64(), info.at("processed").as_int64()) &&
-                metadata(header) == metadata(parse_header(info)), "invalid manifest range or identity");
+        check_status(info, header, first);
         if (verified >= first) scan(dir, header, first, verified, visit, verified == last);
         if (verified < last) break;
         first = last + 1;
     }
+}
+
+void rebuild_index(const fs::path& dir) {
+    auto header = parse_header(load_status(dir / "1.json"));
+    for (Number first = 1; fs::exists(file_for(dir, first, ".json")); ) {
+        auto info = load_status(file_for(dir, first, ".json"));
+        check_status(info, header, first);
+        auto last = info.at("last").as_int64();
+        std::string rebuilt;
+        scan(dir, header, first, last, {}, true, &rebuilt);
+        auto path = file_for(dir, first, ".idx");
+        if (fs::exists(path)) {
+            require(!fs::is_symlink(path) && fs::is_regular_file(path), "unsafe index path");
+            std::ifstream input(path, std::ios::binary);
+            std::string previous(rebuilt.size(), '\0');
+            if (input.read(previous.data(), previous.size()) && previous == rebuilt && input.peek() == EOF) {
+                first = last + 1;
+                continue;
+            }
+            // 只替换派生索引，保留原文件以便诊断。
+            auto backup = path.string() + ".bad";
+            while (fs::exists(backup)) backup += ".bad";
+            fs::create_hard_link(path, backup);
+        }
+        atomic_write(path, rebuilt);
+        first = last + 1;
+    }
+}
+
+json::object inspect_recording(const fs::path& dir) {
+    Book book;
+    Header header;
+    Number verified = 0, last = 0, last_valid = 0;
+    json::object report{{"status", "complete"}};
+    auto observe = [&](const Header& meta, const Message& msg) {
+        process(book, meta.instrument, msg);
+        verified = msg.record;
+        if (book.valid) last_valid = msg.record;
+    };
+    bool open_end = false;
+    try {
+        for (Number first = 1; ; ) {
+            auto path = file_for(dir, first, ".json");
+            bool sealed = fs::exists(path);
+            if (!sealed) {
+                path = file_for(dir, first, ".progress");
+                if (first > 1 && !fs::exists(path) && !fs::exists(file_for(dir, first, ".bin"))) break;
+                open_end = true;
+                require(fs::exists(path), "missing durable processing evidence");
+            }
+            auto info = load_status(path);
+            if (first == 1) header = parse_header(info);
+            check_status(info, header, first);
+            last = info.at("last").as_int64();
+            auto limit = info.at("verified").as_int64();
+            if (limit >= first)
+                scan(dir, header, first, limit, observe, sealed && limit == last);
+            if (!sealed || limit < last) {
+                report["status"] = sealed ? "partial" : "unsealed";
+                break;
+            }
+            first = last + 1;
+        }
+    } catch (const std::exception& error) {
+        report["status"] = "damaged";
+        report["first_bad"] = verified + 1;
+        report["error"] = error.what();
+    }
+    report["verified"] = verified;
+    report["last_valid"] = last_valid;
+    report["replayable"] = last_valid > 0;
+    if (verified < last || open_end || report.contains("error")) {
+        json::array unknown{verified + 1, nullptr};
+        if (!open_end && last > verified) unknown[1] = last;
+        report["unknown"] = std::move(unknown);
+    }
+    return report;
 }
 
 json::object recorded_view(Book& book, const Header& header, const Message& msg) {

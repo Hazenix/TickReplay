@@ -7,6 +7,14 @@ int main(int argc, char** argv) {
     using namespace tick;
     Number record = 0;
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "reindex") {
+            rebuild_index(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "inspect") {
+            std::cout << boost::json::serialize(inspect_recording(argv[2])) << '\n';
+            return 0;
+        }
         if (argc > 1 && (std::string_view(argv[1]) == "record" || std::string_view(argv[1]) == "replay"))
             return record_command(argc, argv);
         if ((argc == 2 || argc == 3 || argc == 5) && std::string_view(argv[1]) == "book") {
@@ -32,7 +40,8 @@ int main(int argc, char** argv) {
         std::cerr << "usage: tickreplay book [SYMBOL [TICK STEP]]\n"
                   << "       tickreplay csv FILE SYMBOL MARKET UTC ms TICK STEP\n";
     } catch (const std::exception& error) {
-        std::cerr << "record=" << record << " " << error.what() << '\n';
+        if (record) std::cerr << "record=" << record << " ";
+        std::cerr << error.what() << '\n';
     }
     return 1;
 }

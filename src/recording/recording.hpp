@@ -47,6 +47,8 @@ private:
 };
 
 using Visitor = std::function<void(const Header&, const Message&)>;
+void rebuild_index(const std::filesystem::path& dir);
+boost::json::object inspect_recording(const std::filesystem::path& dir);
 void read_recording(const std::filesystem::path& dir, const Visitor&);
 boost::json::object recorded_view(Book&, const Header&, const Message&);
 int record_command(int argc, char** argv);
