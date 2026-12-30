@@ -1,0 +1,7 @@
+1000	1	1	delta	{"e":"depthUpdate","E":900,"s":"BTCUSDT","U":98,"u":101,"b":[["100","7"]],"a":[]}
+1000	1	1	snapshot	{"lastUpdateId":100,"bids":[["100","12"],["99","4"]],"asks":[["102","3"]]}
+1000	1	1	delta	{"e":"depthUpdate","E":900,"s":"BTCUSDT","U":98,"u":101,"b":[["100","7"]],"a":[]}
+1000	1	1	delta	{"e":"depthUpdate","E":901,"s":"BTCUSDT","U":101,"u":103,"b":[["100","0"]],"a":[]}
+1001	1	1	delta	{"e":"depthUpdate","E":902,"s":"BTCUSDT","U":106,"u":107,"b":[],"a":[]}
+1002	1	2	delta	{"e":"depthUpdate","E":903,"s":"BTCUSDT","U":108,"u":111,"b":[["99","6"]],"a":[]}
+1003	1	2	snapshot	{"lastUpdateId":110,"bids":[["99","5"]],"asks":[["102","3"]]}
