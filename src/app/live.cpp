@@ -1,4 +1,5 @@
 #include "app/live.hpp"
+#include "dashboard/server.hpp"
 #include "feed/transport.hpp"
 #include "app/pipeline.hpp"
 #include "app/service.hpp"
@@ -204,6 +205,7 @@ int live_command(int argc, char** argv) {
                                     "Confirm user and server regions, data use and retention before real access.");
     Number duration_ms = 0;
     bool all = false;
+    unsigned short web_port = 0;
     LaneLimits limits;
     net::io_context io;
     net::ssl::context tls(net::ssl::context::tls_client);
@@ -224,6 +226,7 @@ int live_command(int argc, char** argv) {
             return value;
         };
         if (key == "--all") all = true;
+        else if (key == "--web") web_port = positive(65535);
         else if (key == "--duration-ms") duration_ms = positive(604800000);
         else if (mock && key == "--mock-fast") transport.fast = true;
         else if (mock && key == "--mock-dns-error") transport.fail_dns = true;
@@ -271,6 +274,7 @@ int live_command(int argc, char** argv) {
     signals.async_wait([&](auto, int) { stop(); });
     net::steady_timer duration(io, milliseconds(duration_ms));
     if (duration_ms) duration.async_wait([&](auto) { stop(); });
+    Dashboard dashboard(web_port, lanes);
     run_workers(lanes, [&] {
         io.run();
         stop();
