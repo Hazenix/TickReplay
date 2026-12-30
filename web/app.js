@@ -26,7 +26,7 @@ function observe(v, time) {
   if (!prior || prior.valid!==v.valid || breakLine && v.valid)
     log(time, v.sample_ms!=null ? '外部快照 · '+v.snapshot_id : v.valid ? '盘口已同步 · L '+v.L : '盘口不可用 · '+(v.reason||'等待快照'))
   if (prior?.recording!==v.recording && v.recording)
-    log(time,v.recording==='recording'?'录制正常':'录制中断 · '+v.recording_error)
+    log(time,v.recording==='disabled'?'压测时关闭录制':v.recording==='recording'?'录制正常':'录制中断 · '+v.recording_error)
   if (v.valid && (prior?.version!==v.version || v.sample_ms!=null && v.record!==prior?.record))
     h.samples.push(v)
   h.last=v
@@ -142,7 +142,7 @@ function showLive(frame) {
   for (const v of frame.symbols) observe(v,v.receive_ms||frame.now_ms)
   $('metrics').innerHTML=frame.symbols.map(v=>'<tr><td>'+html(v.symbol)+'</td><td>'+
     status(v.connected??(v.type!=='disconnect'&&v.record),'在线','等待')+'</td><td>'+status(v.valid,'已同步','失效')+
-    '</td><td>'+status(v.recording==='recording','正常','中断')+'</td><td>'+status(v.feature_ready,'就绪',v.warming?'预热':'缺失')+
+    '</td><td>'+status(v.recording==='recording','正常',v.recording==='disabled'?'关闭':'中断')+'</td><td>'+status(v.feature_ready,'就绪',v.warming?'预热':'缺失')+
     '</td><td>'+number(v.rate,1)+'</td><td>'+number(v.processing_p50_us)+' / '+number(v.processing_p99_us)+
     '</td><td>'+number(v.market_queue)+' / '+number(v.disk_queue)+'</td><td>'+
     (v.persist_lag_ms==null?number(v.lag_records)+' 条':number(v.persist_lag_ms)+' ms')+'</td><td>'+number(v.reconnects)+'</td></tr>').join('')

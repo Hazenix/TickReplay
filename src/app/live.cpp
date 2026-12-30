@@ -268,6 +268,12 @@ int live_command(int argc, char** argv) {
         }
         else if (key == "--web") web_port = positive(65535);
         else if (key == "--duration-ms") duration_ms = positive(604800000);
+        else if (mock && key == "--mock-measure") {
+            if (++i == argc) throw std::invalid_argument("expected disk or memory");
+            limits.measure = argv[i];
+            if (limits.measure != "disk" && limits.measure != "memory")
+                throw std::invalid_argument("expected disk or memory");
+        }
         else if (mock && key == "--mock-fast") transport.fast = true;
         else if (mock && key == "--mock-dns-error") transport.fail_dns = true;
         else if (mock && key == "--mock-market-limit") limits.market_capacity = positive(4096);
@@ -286,6 +292,8 @@ int live_command(int argc, char** argv) {
         else if (mock && key == "--rotate-ms") transport.rotation = milliseconds(positive(86400000));
         else throw std::invalid_argument("unknown live option " + std::string(key));
     }
+    if (!limits.measure.empty() && (all || limits.stop_at))
+        throw std::invalid_argument("measurement requires a single mock feed without an outage");
     CaptureLock lock(argv[2]);
     preflight(argv[2]);
     std::deque<Live> live;
@@ -314,16 +322,19 @@ int live_command(int argc, char** argv) {
     signals.async_wait([&](auto, int) { stop(); });
     net::steady_timer duration(io, milliseconds(duration_ms));
     if (duration_ms) duration.async_wait([&](auto) { stop(); });
-    Dashboard dashboard(web_port, lanes, argv[0], registry);
-    run_workers(lanes, [&] {
-        io.run();
-        stop();
-    });
+    {
+        Dashboard dashboard(web_port, lanes, argv[0], registry);
+        run_workers(lanes, [&] {
+            io.run();
+            stop();
+        });
+    }
     bool failed = false;
     for (auto& channel : live) {
         failed |= !channel.failure.empty();
+        channel.lane.report_samples();
         channel.lane.event("shutdown", channel.sequence, {{"received", channel.sequence},
-            {"reason", channel.failure}, {"needs_check", channel.sequence > channel.lane.verified}});
+            {"reason", channel.failure}, {"needs_check", channel.lane.limits.measure != "memory" && channel.sequence > channel.lane.verified}});
     }
     if (transport.denied) return 77;
     return failed ? 1 : 0;

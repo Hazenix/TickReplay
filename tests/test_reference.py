@@ -1,5 +1,6 @@
 """用顺序表重算每次变更，独立于 C++ 的有序价位表和增量滑动窗口。"""
 import json
+from collections import deque
 import random
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -54,43 +55,64 @@ def average(history):
     return total / 60000
 
 
-def check_recording(path):
-    messages = list(synthetic(3000))
-    lines = [f"{100000 + i * 97}\t1\t1\t{'snapshot' if i == 1 else 'delta'}\t"
-             + json.dumps(event, separators=(",", ":")) for i, event in enumerate(messages)]
-    captured = run("record", path, "--segment-bytes", "55000", rows=lines)
-    replayed = run("replay", path)
-    assert len(captured) == len(replayed) == len(messages) == 3281
-    bids, asks, history = [], [], []
-    apply(bids, messages[1]["bids"])
-    apply(asks, messages[1]["asks"])
-    last = 100
+def line(i, event):
+    kind = "snapshot" if i == 1 else "delta"
+    return f"{100000 + i * 97}\t1\t1\t{kind}\t" + json.dumps(event, separators=(",", ":"))
+
+
+def reference(messages):
+    # 合成源有效批次相隔至少 97 ms，保留跨越窗口的前一批即可。
+    history = deque(maxlen=621)
+    bids, asks = [], []
+    last, version = 100, 0
     for i, event in enumerate(messages):
-        for view in (captured[i], replayed[i]):
-            verify(view, record=i + 1, raw=lines[i].split("\t", 4)[-1])
+        identity = dict(symbol="BTCUSDT", record=i+1, receive_ms=100000+i*97,
+                        raw=line(i, event).split("\t", 4)[-1],
+                        U=event.get("U", 100), u=event.get("u", 100), gap_count=0, gaps=[])
         if i == 0:
-            verify(captured[i], valid=False, version=0)
-            verify(replayed[i], valid=False, version=0)
+            first = event
+            fields = dict(mid_price=None, mid_twice=None, spread=None, imbalance5=None, avg_spread_60s=None)
+            yield dict(**identity, valid=False, version=0, L=0, bids=[], asks=[], known_bids=[], known_asks=[],
+                       **fields, feature_ready=False, feature_reasons=dict.fromkeys(fields, "invalid_book"))
             continue
         if i == 1:
-            event = messages[0]
+            apply(bids, event["bids"])
+            apply(asks, event["asks"])
+            event = first
         if event["u"] > last:
+            assert event["U"] <= last+1 <= event["u"]
             apply(bids, event["b"])
             apply(asks, event["a"])
             last = event["u"]
             bids.sort(reverse=True)
             asks.sort()
             history.append((event["E"], asks[0][0] - bids[0][0]))
+            version += 1
         buy = sum(qty for price, qty in bids[:5])
         sell = sum(qty for price, qty in asks[:5])
-        expected = dict(valid=True, L=last, version=len(history), bids=bids[:10], asks=asks[:10],
-                        spread=history[-1][1], avg_spread_60s=average(history), gap_count=0,
-                        imbalance5=(buy - sell) / (buy + sell), mid_twice=bids[0][0] + asks[0][0])
-        for view in (captured[i], replayed[i]):
-            verify(view, **expected)
+        mean = average(history)
+        twice = bids[0][0] + asks[0][0]
+        yield dict(**identity, valid=True, L=last, version=version, bids=bids[:10], asks=asks[:10],
+                   known_bids=list(bids), known_asks=list(asks), spread=history[-1][1],
+                   avg_spread_60s=mean, imbalance5=(buy - sell) / (buy + sell),
+                   mid_price=twice/2, mid_twice=twice, feature_event_ms=history[-1][0],
+                   feature_ready=mean is not None, feature_reasons={} if mean is not None else {"avg_spread_60s":"warming"})
+
+
+def check_recording(path):
+    messages = list(synthetic(3000))
+    rows = [line(i, event) for i, event in enumerate(messages)]
+    captured = run("record", path, "--segment-bytes", "55000", rows=rows)
+    replayed = run("replay", path, "--known")
+    assert len(captured) == len(replayed) == len(messages) == 3281
+    for i, expected in enumerate(reference(messages)):
+        verify(replayed[i], **expected)
+        bids = expected.pop("known_bids")
+        asks = expected.pop("known_asks")
+        verify(captured[i], **expected)
         if i in (1, 2, 119, 621, 1082, 1854, 1890, 2490, 2500, 3245, 3280):
             verify(seek(path, 100000 + i * 97), known_bids=bids, known_asks=asks, **captured[i])
-    assert len(history) == 3001
+    assert captured[-1]["version"] == 3001
 
 
 if __name__ == "__main__":
