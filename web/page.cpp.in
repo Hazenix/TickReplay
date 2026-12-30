@@ -1,0 +1,7 @@
+namespace tick {
+extern const char page[] = R"tickpage(@HTML@
+<style>@CSS@</style>
+<script>@JS@</script>
+</body>
+</html>)tickpage";
+}

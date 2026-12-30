@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TickReplay · 行情看板</title>
+</head>
+<body>
+<header>
+  <div class="brand"><svg viewBox="0 0 30 30" aria-hidden="true"><path d="M2 14h5l5-11 6 24 5-13h5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>TickReplay</div>
+  <nav aria-label="模式"><button data-mode="live" aria-pressed="true">实时行情</button></nav>
+  <div class="status"><span id="source"></span><span id="link" role="status">正在连接</span></div>
+</header>
+<main>
+  <section id="selection"><div id="symbols" class="tabs" aria-label="标的"></div>
+    <div class="id">采集批次 <b id="task">—</b><span id="clock"></span></div>
+  </section>
+  <div id="alert" role="alert" hidden></div>
+  <section class="board">
+    <article class="ladder">
+      <h2>十档盘口 <small id="latest">等待同步</small></h2>
+      <div class="row labels"><span>档位</span><span>价格 · USDT</span><span>数量</span><span>累计量</span></div>
+      <div id="asks"></div>
+      <div id="mid"><b>—</b><span>中间价</span></div>
+      <div id="bids"></div>
+    </article>
+    <div class="right">
+      <article>
+        <h2>累计深度 <small class="legend"><span class="buy">买盘</span><span class="sell">卖盘</span>数量 / 价格 (USDT)</small></h2>
+        <div id="depth"></div>
+      </article>
+      <article>
+        <h2>盘口特征 <small>最近观测 · 事件时间</small></h2>
+        <div id="features"></div>
+      </article>
+    </div>
+  </section>
+  <section id="operations">
+    <article>
+      <h2>运行指标 <small id="disk"></small></h2>
+      <div class="scroll"><table><thead><tr><th>标的</th><th>连接</th><th>盘口</th><th>录制</th><th>特征</th><th>消息 / 秒</th><th>P50 / P99 (μs)</th><th>行情 / 写盘积压</th><th>持久化滞后</th><th>重连</th></tr></thead><tbody id="metrics"></tbody></table></div>
+    </article>
+    <article><h2>事件时间线 <small id="position"></small></h2><ol id="timeline"></ol></article>
+  </section>
+</main>
