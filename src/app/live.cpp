@@ -1,12 +1,12 @@
 #include "app/live.hpp"
 #include "feed/transport.hpp"
 #include "app/pipeline.hpp"
+#include "app/service.hpp"
 #include <boost/asio/post.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/signal_set.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <iostream>
 #include <deque>
 #include <csignal>
 #include <random>
@@ -103,7 +103,7 @@ struct Live {
             round = 1;
             requesting = false;
             auto delay = backoff();
-            std::cerr << lane.header.instrument.symbol << " " << failure << " retry_ms=" << delay.count() << std::endl;
+            lane.event("reconnect", sequence, {{"reason", failure}, {"retry_ms", delay.count()}});
             co_await sleep(delay);
         }
     }
@@ -153,7 +153,7 @@ struct Live {
                 if (transport.denied) throw;
                 if (origin != connection) break;
                 failure = exception.what();
-                std::cerr << lane.header.instrument.symbol << " " << path << " " << failure << std::endl;
+                lane.event("request_failed", sequence, {{"reason", failure}, {"endpoint", path}});
                 receive("control", failure);
             }
             co_await sleep(backoff());
@@ -189,7 +189,7 @@ struct Live {
             timer.expires_after(100ms);
             co_await timer.async_wait(net::use_awaitable);
             if (last_depth >= 0 && elapsed() - last_depth > (transport.fast ? 200 : 5000)) {
-                std::cerr << lane.header.instrument.symbol << " depth silent" << std::endl;
+                lane.event("depth silent", sequence);
                 receive("control", "depth silent");
                 last_depth = -1;
             }
@@ -243,6 +243,8 @@ int live_command(int argc, char** argv) {
         else if (mock && key == "--rotate-ms") transport.rotation = milliseconds(positive(86400000));
         else throw std::invalid_argument("unknown live option " + std::string(key));
     }
+    CaptureLock lock(argv[2]);
+    preflight(argv[2]);
     std::deque<Live> live;
     std::vector<Lane*> lanes;
     for (auto symbol : {"BTCUSDT", "ETHUSDT", "SOLUSDT"}) {
@@ -255,19 +257,32 @@ int live_command(int argc, char** argv) {
     }
     std::signal(SIGPIPE, SIG_IGN);
     net::signal_set signals(io, SIGTERM, SIGINT);
-    signals.async_wait([&](auto, int) { io.stop(); });
-    net::steady_timer duration(io, milliseconds(duration_ms));
-    if (duration_ms) duration.async_wait([&](auto) { io.stop(); });
-    run_workers(lanes, [&] {
-        io.run();
+    bool stopping = false;
+    auto stop = [&] {
+        if (stopping) return;
+        stopping = true;
         for (auto& channel : live) {
+            channel.lane.connected = false;
             if (channel.lane.ready)
                 channel.receive("disconnect", channel.failure.empty() ? "stopped" : channel.failure);
         }
+        io.stop();
+    };
+    signals.async_wait([&](auto, int) { stop(); });
+    net::steady_timer duration(io, milliseconds(duration_ms));
+    if (duration_ms) duration.async_wait([&](auto) { stop(); });
+    run_workers(lanes, [&] {
+        io.run();
+        stop();
     });
-    for (auto& channel : live)
-        if (!channel.failure.empty()) throw std::runtime_error(channel.failure);
-    return 0;
+    bool failed = false;
+    for (auto& channel : live) {
+        failed |= !channel.failure.empty();
+        channel.lane.event("shutdown", channel.sequence, {{"received", channel.sequence},
+            {"reason", channel.failure}, {"needs_check", channel.sequence > channel.lane.verified}});
+    }
+    if (transport.denied) return 77;
+    return failed ? 1 : 0;
 }
 
 } // namespace tick

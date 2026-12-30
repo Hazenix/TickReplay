@@ -1,7 +1,9 @@
 #include "app/pipeline.hpp"
+#include "app/service.hpp"
 #include "market/features.hpp"
 #include <algorithm>
-#include <iostream>
+#include <condition_variable>
+#include <cstdlib>
 #include <thread>
 #include <poll.h>
 #include <unistd.h>
@@ -18,6 +20,15 @@ Number Lane::elapsed_us() const {
     return duration_cast<microseconds>(Clock::now() - started).count();
 }
 
+void Lane::event(std::string_view name, Number record, json::object extra) const {
+    extra["event"] = name;
+    extra["batch"] = header.batch;
+    extra["symbol"] = header.instrument.symbol;
+    extra["record"] = record;
+    extra["verified"] = verified.load();
+    log_event(std::move(extra));
+}
+
 void Lane::interrupt(std::string cause, Number record, Number receive_ms) {
     {
         std::lock_guard lock(publication);
@@ -27,7 +38,7 @@ void Lane::interrupt(std::string cause, Number record, Number receive_ms) {
         lost_since_ms = receive_ms;
         first_lost = record;
     }
-    std::cerr << header.instrument.symbol << " recording interrupted: " << cause << std::endl;
+    event("recording interrupted", record, {{"reason", cause}});
 }
 
 void Lane::revoke(const Message& message, std::string cause) {
@@ -38,7 +49,14 @@ void Lane::revoke(const Message& message, std::string cause) {
 }
 
 bool Lane::enqueue(const SharedMessage& message) {
-    received = message->record;
+    {
+        std::lock_guard lock(publication);
+        received = message->record;
+        receive_times.push_back(message->mono_ms);
+        if (receive_times.size() > 8192) receive_times.pop_front();
+    }
+    if (message->type == "connect") connected = true;
+    if (message->type == "disconnect") connected = false;
     if (message->type == "disconnect") revoke(*message, message->raw);
     if (!disk.push(message)) {
         interrupt("disk_queue_full", message->record, message->receive_ms);
@@ -46,7 +64,7 @@ bool Lane::enqueue(const SharedMessage& message) {
     disk_peak = std::max({size_t{1}, disk_peak.load(), disk.size()});
     if (!market.push(message)) {
         revoke(*message, "market_queue_full");
-        ++market_drops;
+        if (++market_drops == 1) event("market_queue_full", message->record);
         interrupt("unconfirmed_market", message->record, message->receive_ms);
         return false;
     }
@@ -57,14 +75,22 @@ bool Lane::enqueue(const SharedMessage& message) {
 json::object Lane::view() {
     std::shared_ptr<const json::object> saved;
     std::string invalid_reason, recording_error;
-    Number gap_first, gap_last, missing;
+    Number gap_first, gap_last, missing, position, confirmed;
+    json::value persist_lag;
+    bool online;
     {
         std::lock_guard lock(publication);
         saved = latest;
+        online = connected.load();
+        position = received;
+        confirmed = verified;
+        if (confirmed > 0 && confirmed <= position && size_t(position - confirmed) < receive_times.size())
+            persist_lag = receive_times.back() - receive_times[receive_times.size() - 1 - (position - confirmed)];
         if (saved && saved->at("valid").as_bool()) {
             auto generation = std::pair{saved->at("active_connection").as_int64(), saved->at("sync_round").as_int64()};
             if (saved->at("record").as_int64() <= revoked || generation <= revoked_round)
                 invalid_reason = reason;
+            else if (!online) invalid_reason = "disconnected";
         }
         recording_error = disk_error;
         gap_first = first_lost;
@@ -94,8 +120,14 @@ json::object Lane::view() {
     }
     out["recording"] = recording_error.empty() ? "recording" : "interrupted";
     out["recording_error"] = recording_error;
-    out["verified"] = verified.load();
-    out["received"] = received.load();
+    out["verified"] = confirmed;
+    out["received"] = position;
+    out["connected"] = online;
+    out["persist_lag_ms"] = persist_lag;
+    if (!saved) {
+        out["feature_ready"] = false;
+        out["last_recovery"] = nullptr;
+    }
     return out;
 }
 
@@ -148,7 +180,14 @@ bool Lane::process_batch(bool draining) {
             current["recovery"] = json::object{{"invalid_ms", invalid}, {"wait_ms", attempt - invalid},
                 {"subscribe_ms", subscribed - attempt}, {"snapshot_ms", snapshot - subscribed},
                 {"catch_up_ms", message->mono_ms - snapshot}, {"total_ms", message->mono_ms - invalid}};
+            last_recovery = current.at("recovery");
             invalid = -1;
+        }
+        current["last_recovery"] = last_recovery;
+        if (book.valid != was_valid) {
+            json::object detail{{"L", book.last}, {"gap_count", book.gap_count}, {"reason", book.reason}};
+            if (auto recovery = current.if_contains("recovery")) detail["recovery"] = *recovery;
+            event(book.valid ? "book_ready" : "book_invalid", message->record, std::move(detail));
         }
         if (book.valid && current.at("disposition") == "applied") last_valid_ms = message->receive_ms;
         current["last_valid_ms"] = last_valid_ms;
@@ -190,7 +229,8 @@ bool Lane::space_available(Number record) {
 
 void Lane::resume(const Message& message, const Message& confirmation) {
     if (confirmation.type != "resume" || message.record <= first_lost) return;
-    recorder.emplace(dir, header, message, confirmation.raw, first_lost, lost_since_ms, disk_error);
+    auto gap_first = first_lost;
+    recorder.emplace(dir, header, message, confirmation.raw, gap_first, lost_since_ms, disk_error);
     verified = recorder->verified();
     {
         std::lock_guard lock(publication);
@@ -201,7 +241,7 @@ void Lane::resume(const Message& message, const Message& confirmation) {
         need_anchor = false;
     }
     failed = false;
-    std::cerr << header.instrument.symbol << " recording resumed record=" << message.record << std::endl;
+    event("recording resumed", message.record, {{"gap_first", gap_first}, {"gap_last", message.record - 1}});
 }
 
 bool Lane::write_batch(bool draining) {
@@ -349,9 +389,26 @@ void run_workers(const std::vector<Lane*>& lanes, const std::function<void()>& r
         error = std::current_exception();
     }
     network_done = true;
+    // fsync 也可能长期阻塞。到期不补签确认，重启时只核查已有的连续前缀。
+    std::mutex shutdown_mutex;
+    std::condition_variable drained;
+    bool complete = false;
+    std::thread deadline([&] {
+        std::unique_lock lock(shutdown_mutex);
+        if (drained.wait_for(lock, 8s, [&] { return complete; })) return;
+        for (auto* lane : lanes)
+            lane->event("shutdown_timeout", lane->received, {{"unknown_from", lane->verified + 1}});
+        std::_Exit(124);
+    });
     market.join();
     disk.join();
     terminal.join();
+    {
+        std::lock_guard lock(shutdown_mutex);
+        complete = true;
+    }
+    drained.notify_one();
+    deadline.join();
     if (error) std::rethrow_exception(error);
 }
 
