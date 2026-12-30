@@ -43,6 +43,7 @@ struct Book {
     void invalidate(std::string error);
 
 private:
+    friend class CheckpointTimer;
     bool loaded = false;
     Number cursor = 0;
     std::vector<Batch> pending;
