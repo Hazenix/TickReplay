@@ -84,3 +84,19 @@ time{color:var(--soft);margin-right:16px}
 #ranges{max-height:76px;overflow:auto}
 #progress{color:var(--focus)}
 @media(max-width:520px){#plan label{width:calc(50% - 4px)}#plan label:first-child{width:100%}#offline input{width:100%}#offline #target{max-width:153px}#offline button{padding:7px 10px}#offline{padding:10px}}
+#fault-plan,#play-controls{display:contents}
+#offline #trigger,#offline #seed,#offline #duration{width:110px}
+#experiment{display:grid;gap:12px;font-size:13px}
+#report,#instant,.book-info{padding:12px 16px;line-height:1.75;overflow-wrap:anywhere}
+#moments{display:flex;flex-wrap:wrap;gap:8px;padding:0 16px}
+#moments button{text-align:left;font-size:13px;line-height:1.6}
+#moments button[aria-pressed=true]{background:#153557;border-color:var(--focus)}
+#moments small{color:#b4c7de}
+#comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+#comparison td,#comparison th{padding:7px 12px}
+#comparison .empty{text-align:center;padding:48px 12px}
+#instant{color:var(--focus)}
+@media(max-width:800px){#comparison{grid-template-columns:1fr}#comparison td,#comparison th{padding:6px 8px}#moments button{padding:5px 9px}#report,#instant,.book-info{padding:10px}}
+@media(max-width:520px){#plan #fault-plan label{width:calc(50% - 4px)}#offline #trigger,#offline #seed,#offline #duration,#fault-plan select{width:100%}#moments{padding:0 10px}#plan #fault-plan input{width:100%}}
+#report{display:flex;gap:4px 16px;flex-wrap:wrap}
+#report span+span{border-left:1px solid var(--line);padding-left:12px}

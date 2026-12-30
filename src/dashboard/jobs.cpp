@@ -74,7 +74,9 @@ Jobs::Jobs(std::string binary, const std::string& registry)
                 data["recording_gaps"] = info.at("recording_gaps");
                 if (auto unknown = info.if_contains("unknown")) data["unknown"] = *unknown;
                 Book book;
-                bool usable = false;
+                bool usable = false, snapshot = false;
+                Number connection = -1, round = -1;
+                std::vector<Delta> targets;
                 read_recording(path, [&](const Header& header, const Message& message) {
                     check(header.instrument.symbol == symbol);
                     if (!data.contains("from")) {
@@ -84,9 +86,26 @@ Jobs::Jobs(std::string binary, const std::string& registry)
                     data["to"] = message.receive_ms;
                     auto view = recorded_view(book, header, message);
                     usable |= book.valid;
+                    if (view.contains("recording_gap_first")) snapshot = false;
+                    if (message.type == "snapshot") snapshot = true;
+                    if (message.type == "delta" && view.at("disposition") != "invalid") {
+                        if (!targets.empty() && targets.back().record == message.record - 1 &&
+                            connection == message.connection && round == message.round)
+                            targets.back().adjacent = true;
+                        targets.push_back({message.record, message.receive_ms, snapshot, false});
+                        connection = message.connection;
+                        round = message.round;
+                        if (snapshot && !data.contains("suggested_record")) data["suggested_record"] = message.record;
+                    }
                     data["gaps"] = std::move(view.at("gaps"));
                 });
                 check(usable);
+                if (!targets.empty()) {
+                    data["first_delta"] = targets.front().record;
+                    data["last_delta"] = targets.back().record;
+                    if (!data.contains("suggested_record")) data["suggested_record"] = targets.front().record;
+                    deltas.emplace(id, std::move(targets));
+                }
             }
         } catch (const std::exception&) {
             // 单份无深度、未封存或损坏的数据不能阻断实时采集。
@@ -143,12 +162,27 @@ void Jobs::Child::stop(std::string reason) {
 
 void Jobs::Child::update(json::object event) {
     check(event.at("mode") == state.at("mode"));
-    for (auto key : {"state", "record", "virtual_ms", "speed"}) state[key] = event.at(key);
     if (event.at("kind") == "event") {
         check(event.at("symbol") == state.at("symbol"));
         event["task_id"] = state.at("task_id");
-        state["view"] = std::move(event);
     }
+    if (state.at("mode") == "fault") {
+        check(event.at("symbol") == state.at("symbol"));
+        if (event.at("kind") == "summary") {
+            state["summary"] = std::move(event);
+            state["state"] = "done";
+            return;
+        }
+        auto& moments = state.at("moments").as_array();
+        if (!event.at("milestones").as_array().empty() && moments.size() < 12)
+            moments.push_back(event);
+        state["record"] = event.at("source_record");
+        state["virtual_ms"] = event.at("virtual_ms");
+        state["state"] = "running";
+    } else {
+        for (auto key : {"state", "record", "virtual_ms", "speed"}) state[key] = event.at(key);
+    }
+    if (event.at("kind") == "event") state["view"] = std::move(event);
 }
 
 void Jobs::Child::read_output() {
@@ -208,11 +242,42 @@ json::object Jobs::list() const {
     return {{"session", token}, {"datasets", datasets}, {"rejected", rejected}, {"jobs", std::move(jobs)}};
 }
 
+void Jobs::append_fault(const json::object& input, std::vector<std::string>& args) const {
+    const auto& plan = input.at("plan").as_object();
+    auto action = field(plan, "action"), recovery = field(plan, "recovery");
+    auto seed = plan.at("seed").as_int64(), record = plan.at("record").as_int64();
+    check(seed >= 0 && record > 0 && (recovery == "recorded" || recovery == "simulated"));
+    check(action == "drop" || action == "duplicate" || action == "reorder" || action == "delay" ||
+          action == "disconnect" || action == "late-snapshot" || action == "rate-limit" || action == "timeout");
+    // 只查登记时扫描出的封存增量，HTTP 线程无需为用户输入重读整个目录。
+    const auto& targets = deltas.at(field(input, "dataset"));
+    auto target = std::lower_bound(targets.begin(), targets.end(), record,
+        [](const Delta& delta, Number at) { return delta.record < at; });
+    auto to = input.at("to").as_int64();
+    check(target != targets.end() && target->record == record &&
+          target->receive_ms >= input.at("from").as_int64() && target->receive_ms <= to);
+    if (action == "late-snapshot") check(target->past_snapshot);
+    if (action == "reorder") check(target->adjacent && std::next(target)->receive_ms <= to);
+    if (action == "timeout") check(recovery == "recorded");
+
+    args.insert(args.begin(), {binary, "fault"});
+    args.insert(args.end(), {field(input, "symbol"), action, std::to_string(record), "--seed",
+                             std::to_string(seed), "--recovery", recovery});
+    if (plan.size() == 4) return;
+    check(plan.size() == 5);
+    std::string option = action == "delay" ? "delay" : action == "rate-limit" ? "retry" :
+                         action == "timeout" ? "timeout" : "";
+    check(!option.empty());
+    auto value = plan.at(option + "_ms").as_int64();
+    check(value > 0 && value <= std::numeric_limits<Number>::max() - target->receive_ms);
+    args.insert(args.end(), {"--" + option + "-ms", std::to_string(value)});
+}
+
 json::object Jobs::create(const json::object& input) {
     auto id = field(input, "dataset");
     auto found = std::find_if(datasets.begin(), datasets.end(), [&](const auto& item){ return item.at("id").as_string() == id; });
     check(found != datasets.end() && found->at("symbol") == input.at("symbol"));
-    check(input.size() == 5 && input.at("mode") == "replay");
+
     auto from = input.at("from").as_int64(), to = input.at("to").as_int64();
     check(from <= to && from >= found->at("from").as_int64() && to <= found->at("to").as_int64());
     if (auto found = sample_times.find(id); found != sample_times.end()) {
@@ -221,8 +286,16 @@ json::object Jobs::create(const json::object& input) {
         check(first != times.end() && *first <= to);
     }
     auto args = arguments.at(id);
-    args.insert(args.begin(), {binary, "play"});
-    args.insert(args.end(), {"--paused", "--from", std::to_string(from), "--to", std::to_string(to)});
+    if (input.at("mode") == "fault") {
+        check(input.size() == 6 && found->at("type") == "recording");
+        append_fault(input, args);
+    } else {
+        check(input.size() == 5 && input.at("mode") == "replay");
+        args.insert(args.begin(), {binary, "play"});
+        args.push_back("--paused");
+    }
+    args.insert(args.end(), {"--from", std::to_string(from), "--to", std::to_string(to)});
+    if (input.at("mode") == "fault") args.push_back("--observe");
     check(std::count_if(children.begin(), children.end(), [](auto& job){return job.pid > 0;}) < 8);
     if (children.size() == 32)
         children.erase(std::find_if(children.begin(), children.end(), [](auto& job){return job.pid < 0;}));
@@ -231,6 +304,7 @@ json::object Jobs::create(const json::object& input) {
         child.state = input;
         child.state["task_id"] = random_id();
         child.state["state"] = "starting";
+        if (input.at("mode") == "fault") child.state["moments"] = json::array{};
         child.launch(std::move(args));
     } catch (...) {
         children.pop_back();
@@ -251,6 +325,7 @@ json::object Jobs::control(const json::object& input) {
             child.stop("user");
             return state;
         }
+        check(state.at("mode") == "replay");
         if (action == "seek" && input.size() == 3) {
             auto time = input.at("value").as_int64();
             check(time >= state.at("from").as_int64() && time <= state.at("to").as_int64());

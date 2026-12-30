@@ -161,6 +161,8 @@ function selectSymbol(next) {
 $('symbols').onclick=event=>{if (event.target.matches('button')) selectSymbol(event.target.textContent)}
 
 function disconnect() {
+  $('experiment').hidden=true
+  $('progress').hidden=$('controls').hidden=true
   seenAt=0
   $('link').textContent='重连中'
   $('link').className='warn'
@@ -206,6 +208,8 @@ function warn(text='') {
 }
 function resetBook() {
   latest=null
+  instant=-1
+  $('experiment').hidden=true
   seenAt=0
   series.clear()
   $('source').textContent=''
@@ -221,6 +225,11 @@ function chooseMode(next) {
     button.setAttribute('aria-pressed',button.dataset.mode===mode)
   $('selection').hidden=$('operations').firstElementChild.hidden=mode!=='live'
   $('offline').hidden=mode==='live'
+  const testing=mode==='fault'
+  $('fault-plan').hidden=$('fault-plan').disabled=$('repeat').hidden=!testing
+  document.querySelector('.board').hidden=$('operations').hidden=$('play-controls').hidden=testing
+  $('create').textContent=testing?'启动实验':'创建回放'
+  $('create').disabled=true
   taskId=localStorage.getItem('tick.'+mode)
   resetBook()
   warn()
@@ -232,10 +241,11 @@ for (const button of document.querySelectorAll('[data-mode]'))
 function dataset() {return registry.datasets.find(d=>d.id===$('dataset').value)}
 function selectDataset() {
   const current=dataset()
+  $('repeat').disabled=false
   $('create').disabled=!current
   $('from').disabled=$('to').disabled=!current
   if (!current) {
-    $('ranges').textContent='暂无可回放的登记数据。请在本机登记已封存的深度录制或 L2 快照 CSV。'
+    $('ranges').textContent=mode==='fault'?'暂无可用于实验的封存增量。实时流和外部快照无法注入故障。':'暂无可回放的登记数据。请在本机登记已封存的深度录制或 L2 快照 CSV。'
     return
   }
   for (const key of ['from','to']) {
@@ -244,6 +254,12 @@ function selectDataset() {
     $(key).value=current[key]
   }
   const notes=['可回放 '+current.from+'–'+current.to+' ms']
+  if (mode==='fault') {
+    $('trigger').min=current.first_delta
+    $('trigger').max=current.last_delta
+    $('trigger').value=current.suggested_record
+    notes.push('首末增量 #'+current.first_delta+'–#'+current.last_delta+' · 触发位置需为所选区间内的增量')
+  }
   if (current.samples) {
     notes[0]='仅可见 '+current.count+' 个采样点 · '+current.samples.slice(0,16).join('、')+(current.count>16?'…':'')+' ms'
   }
@@ -266,8 +282,9 @@ function showJob(frame) {
   $('progress').textContent=frame.symbol+'　'+stateLabel[frame.state]+'　记录 #'+(frame.record??'—')+
     '　虚拟时间 '+(frame.record?frame.virtual_ms:'—')+' ms　区间 '+frame.from+'–'+frame.to+
     (frame.reason?'　'+(frame.reason==='user'?'手动停止':frame.reason):'')
-  for (const field of $('controls').querySelectorAll('button,input,#speed'))
+  for (const field of $('controls').querySelectorAll('button[data-action],input,#speed'))
     field.disabled=!['paused','running','starting'].includes(frame.state)
+  if (mode==='fault') return showExperiment(frame)
   if (frame.speed!=null && document.activeElement!==$('speed')) $('speed').value=frame.speed
   if (frame.view) {
     const v=frame.view
@@ -286,7 +303,8 @@ async function connectOffline(generation,retry) {
   warn(registry.rejected.map(d=>d.id+(d.type==='csv'?' 未通过 L2 快照校验，成交或 K 线无法重建深度。':' 无可用的封存深度。')).join('　'))
   const jobs=registry.jobs.filter(job=>job.mode===mode)
   const job=jobs.find(item=>item.task_id===taskId) || jobs.at(-1)
-  $('dataset').replaceChildren(...registry.datasets.map(d=>new Option(d.symbol+' · '+d.id+(d.type==='csv'?' · 快照':''),d.id)))
+  const choices=registry.datasets.filter(d=>mode!=='fault' || d.first_delta!=null)
+  $('dataset').replaceChildren(...choices.map(d=>new Option(d.symbol+' · '+d.id+(d.type==='csv'?' · 快照':''),d.id)))
   $('tasks').replaceChildren(...jobs.map(task=>new Option(task.symbol+' · '+task.dataset+' · '+task.task_id.slice(0,8),task.task_id)))
   if (job) $('dataset').value=job.dataset
   selectDataset()
@@ -298,6 +316,9 @@ async function connectOffline(generation,retry) {
   taskId=job.task_id
   localStorage.setItem('tick.'+mode,taskId)
   symbol=job.symbol
+  $('from').value=job.from
+  $('to').value=job.to
+  if (job.mode==='fault') loadPlan(job.plan)
   $('tasks').value=taskId
   $('target').min=job.from
   $('target').max=job.to
@@ -324,15 +345,22 @@ async function post(route,body) {
 }
 $('plan').onsubmit=async event=>{
   event.preventDefault()
-  const generation=epoch
   const current=dataset()
-  $('create').disabled=true
+  const body={mode,dataset:current.id,symbol:current.symbol,from:$('from').valueAsNumber,to:$('to').valueAsNumber}
+  if (mode==='fault') body.plan=readPlan()
+  await createJob(body)
+}
+async function createJob(body) {
+  const generation=epoch
+  $('create').disabled=$('repeat').disabled=true
   try {
-    const job=await post('jobs',{mode,dataset:current.id,symbol:current.symbol,from:$('from').valueAsNumber,to:$('to').valueAsNumber})
+    const job=await post('jobs',body)
     if (generation===epoch) openTask(job.task_id)
   } catch {
-    if (generation===epoch) warn('未能确认创建结果。请刷新查看已有任务，检查登记数据、时间范围和会话。')
-  } finally {if (generation===epoch) $('create').disabled=false}
+    if (generation===epoch) warn(mode==='fault'?
+      '无法确认实验。请核对封存增量和时间范围。乱序需下一条为同轮增量，旧快照需已有快照。刷新可查看已创建任务。':
+      '未能确认创建结果。请刷新查看已有任务，检查登记数据、时间范围和会话。')
+  } finally {if (generation===epoch) $('create').disabled=$('repeat').disabled=false}
 }
 async function control(action,value) {
   const generation=epoch
@@ -345,6 +373,120 @@ async function control(action,value) {
   }
 }
 $('speed').onchange=()=>control('speed',$('speed').value)
-for (const button of $('controls').querySelectorAll('button'))
+for (const button of $('controls').querySelectorAll('button[data-action]'))
   button.onclick=()=>control(button.dataset.action,button.dataset.action==='seek'?$('target').valueAsNumber:undefined)
-chooseMode(localStorage.getItem('tick.mode')==='replay'?'replay':'live')
+
+const durations={delay:['delay_ms','延迟 · ms'],'rate-limit':['retry_ms','重试等待 · ms'],timeout:['timeout_ms','超时 · ms']}
+function updateAction() {
+  const action=$('action').value
+  $('duration-label').hidden=$('duration').disabled=!durations[action]
+  $('duration-label').firstElementChild.textContent=durations[action]?.[1]||''
+  $('duration').required=action==='rate-limit'||action==='timeout'
+  $('duration').value=$('duration').required?1000:''
+  $('recovery').disabled=action==='timeout'
+  if (action==='timeout') $('recovery').value='recorded'
+}
+$('action').onchange=updateAction
+function loadPlan(plan) {
+  $('trigger').value=plan.record
+  $('action').value=plan.action
+  $('recovery').value=plan.recovery
+  $('seed').value=plan.seed
+  updateAction()
+  const key=durations[plan.action]?.[0]
+  if (key && plan[key]!=null) $('duration').value=plan[key]
+}
+function readPlan() {
+  const plan={action:$('action').value,record:$('trigger').valueAsNumber,
+    recovery:$('recovery').value,seed:$('seed').valueAsNumber}
+  const key=durations[plan.action]?.[0]
+  if (key && $('duration').value) plan[key]=$('duration').valueAsNumber
+  return plan
+}
+$('repeat').onclick=()=>{
+  const {mode,dataset,symbol,from,to,plan}=latest
+  createJob({mode,dataset,symbol,from,to,plan})
+}
+
+let instant=-1
+const phases={first_difference:'首次分歧',invalidated:'失效',resync:'重新同步',snapshot:'收到快照',
+  recovered:'追平',duplicate:'重复投递',drop:'注入缺失',queued:'等待投递',delay:'延迟投递',reorder:'乱序投递',
+  disconnect:'断线','late-snapshot':'断线','rate-limit':'限流',timeout:'断线',late_snapshot:'旧快照晚到',
+  simulated_snapshot:'模拟快照'}
+const recoveryLabel={no_snapshot:'缺少恢复快照',no_bridge:'尚未衔接增量',recovered:'已追平',
+  rate_limited:'仍在限流',timeout:'恢复超时',not_needed:'未触发恢复'}
+const observations={unknown:'未知',gap:'检测到缺口',disconnect:'断线',invalid:'无效消息'}
+function showExperiment(frame) {
+  const summary=frame.summary
+  const selected=frame.moments[instant]||frame.view
+  if (!selected || frame.state==='failed' || frame.state==='stopped') {
+    $('experiment').hidden=true
+    return
+  }
+  if (selected.mode!=='fault'||selected.symbol!==symbol||selected.task_id!==taskId) return
+  $('experiment').hidden=false
+  $('outcome').textContent=summary?recoveryLabel[summary.recovery]:'实验进行中'
+  const action=document.querySelector('#action option[value="'+frame.plan.action+'"]').textContent
+  const facts=[summary?.injected_loss!=null?'实际注入缺失 #'+summary.injected_loss:action+' #'+frame.plan.record,'固定种子 '+frame.plan.seed]
+  if (summary) {
+    if (summary.delay_ms) facts.push('延迟 '+summary.delay_ms+' ms')
+    if (summary.undelivered) facts.push('区间内未投递')
+    facts.push('接收端判断 '+observations[summary.receiver_observation]+
+      (summary.receiver_gap_record?' · 源 #'+summary.receiver_gap_record:''))
+    facts.push('首个分歧 '+(summary.first_difference?'#'+summary.first_difference.record:'无'))
+    if (summary.duration_ms!=null)
+      facts.push((summary.recovered?'追平':'恢复等待')+'用时 '+summary.duration_ms+' ms')
+    facts.push('原录制行情缺口 '+summary.normal_gap_count+' 次')
+  }
+  const snapshot=frame.moments.find(item=>item.snapshot_origin==='normal')
+  if (snapshot) facts.push('模拟快照来源 · 正常路径 #'+snapshot.source_record)
+  $('report').innerHTML=facts.map(note=>'<span>'+html(note)+'</span>').join('')
+  const ticks=frame.moments.map((item,index)=>{
+    const label=item.milestones.map(key=>phases[key]).join(' · ')
+    return '<button data-index="'+index+'" aria-pressed="'+(instant===index)+'">'+html(label)+
+      '<small>源 #'+item.source_record+' · '+item.virtual_ms+' ms</small></button>'
+  })
+  ticks.push('<button data-index="-1" aria-pressed="'+(instant===-1)+'">'+(summary?'结束位置':'跟随当前')+
+             '<small>源 #'+frame.view.source_record+' · '+frame.view.virtual_ms+' ms</small></button>')
+  const content=ticks.join('')
+  if ($('moments').innerHTML!==content) $('moments').innerHTML=content
+  $('instant').textContent='对照时刻 '+selected.virtual_ms+' ms　源记录 #'+selected.source_record+
+    '　'+(selected.delivery==null?'未投递':'实际投递 #'+selected.delivery)+
+    (selected.snapshot_origin==='normal'?'　模拟快照取自当时的正常路径':selected.snapshot_origin==='recorded'?'　原录制快照':'')
+  renderSide('normal','正常路径',selected.normal)
+  renderSide('fault','故障路径',selected.fault)
+}
+$('moments').onclick=event=>{
+  const button=event.target.closest('button')
+  if (!button || !latest) return
+  instant=Number(button.dataset.index)
+  showExperiment(latest)
+}
+function renderSide(id,title,v) {
+  const label=id==='normal'?'源记录':'投递记录'
+  const info=[label+' #'+(v.record??'—'),'最后更新 ID '+(v.L??'—')]
+  if (v.valid) {
+    info.push('中间价 '+number(scaled(v.mid_price,v.tick),9),'价差 '+number(scaled(v.spread,v.tick),9))
+  } else if (v.reason!=='gap') info.push(v.reason||'等待同步')
+  if (v.gaps?.length) {
+    const gap=v.gaps.at(-1)
+    info.push('最近行情缺口 '+gap.first+'–'+gap.last)
+  }
+  let content='<h2>'+title+'<small>'+status(v.valid,'有效','不可用')+'</small></h2>'+
+    '<div class="book-info">'+html(info.join('　'))+'</div>'
+  if (!v.valid) content+='<div class="empty">盘口未同步，暂停报价</div>'
+  else {
+    content+='<div class="scroll"><table><thead><tr><th>档位</th><th>买价</th><th>买量</th><th>卖价</th><th>卖量</th></tr></thead><tbody>'
+    for (let i=0;i<Math.max(v.bids.length,v.asks.length);i++) {
+      content+='<tr><td>'+(i+1)+'</td>'
+      for (const [level,style] of [[v.bids[i],'buy'],[v.asks[i],'sell']])
+        content+='<td class="'+style+'">'+number(scaled(level?.[0],v.tick),9)+'</td><td>'+number(scaled(level?.[1],v.step),9)+'</td>'
+      content+='</tr>'
+    }
+    content+='</tbody></table></div>'
+  }
+  $(id).innerHTML=content
+}
+
+const savedMode=localStorage.getItem('tick.mode')
+chooseMode(['replay','fault'].includes(savedMode)?savedMode:'live')
