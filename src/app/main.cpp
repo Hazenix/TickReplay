@@ -1,4 +1,5 @@
 #include "app/live.hpp"
+#include "app/service.hpp"
 #include "recording/recording.hpp"
 #include "feed/decoder.hpp"
 #include "replay/csv.hpp"
@@ -11,6 +12,13 @@ int main(int argc, char** argv) {
     using namespace tick;
     Number record = 0;
     try {
+#ifdef __linux__
+        if (argc >= 5 && std::string_view(argv[argc - 2]) == "--managed-by" &&
+            (std::string_view(argv[1]) == "play" || std::string_view(argv[1]) == "fault")) {
+            limit_offline(argv[argc - 1]);
+            argc -= 2;
+        }
+#endif
         if (argc > 1 && std::string_view(argv[1]) == "export") return export_command(argc, argv);
         if (argc > 1 && std::string_view(argv[1]) == "fault") return fault_command(argc, argv);
         if (argc > 1 && std::string_view(argv[1]) == "live") return live_command(argc, argv);
