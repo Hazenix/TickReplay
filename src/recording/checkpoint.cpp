@@ -1,3 +1,4 @@
+#include "market/features.hpp"
 #include "recording/checkpoint.hpp"
 
 namespace tick {
@@ -24,7 +25,8 @@ std::string CheckpointTimer::encode(const Book& book, json::object view) {
         recent.emplace_back(json::array{record, batch.first, batch.last, batch.event_ms,
                                         known_levels(batch.bids), known_levels(batch.asks)});
     return json::serialize(json::object{
-        {"format", 1}, {"view", std::move(view)}, {"bids", known_levels(book.bids)},
+        {"format", 1}, {"view", std::move(view)}, {"window", known_levels(book.window.samples)},
+        {"bids", known_levels(book.bids)},
         {"asks", known_levels(book.asks)}, {"bid_floor", book.bid_floor},
         {"ask_ceiling", book.ask_ceiling}, {"recent", std::move(recent)}});
 }
@@ -40,7 +42,8 @@ static void restore_levels(auto& levels, const json::value& value) {
 
 Book CheckpointTimer::restore(const json::object& state) {
     const auto& view = state.at("view").as_object();
-    if (state.at("format") != 1 || !view.at("valid").as_bool())
+    if (state.at("format") != 1 || !view.at("valid").as_bool() ||
+        view.at("feature_version") != feature_version)
         throw std::invalid_argument("incompatible checkpoint");
     Book book;
     book.valid = book.loaded = true;
@@ -51,6 +54,18 @@ Book CheckpointTimer::restore(const json::object& state) {
     book.sync_round = view.at("sync_round").as_int64();
     book.last_trusted_record = view.at("last_trusted_record").as_int64();
     book.gap_count = view.at("gap_count").as_int64();
+    book.feature_event_ms = view.at("feature_event_ms").as_int64();
+    book.time_reversed = view.at("time_reversed").as_bool();
+    for (const auto& row : state.at("window").as_array()) {
+        auto event_ms = row.at(0).as_int64(), spread = row.at(1).as_int64();
+        if (event_ms < 0 || event_ms > book.feature_event_ms || spread < 0 ||
+            (!book.window.samples.empty() && event_ms <= book.window.samples.back().first))
+            throw std::invalid_argument("invalid checkpoint window");
+        book.window.observe(event_ms, spread);
+    }
+    if ((!book.window.samples.empty() && book.window.samples.back().first != book.feature_event_ms) ||
+        (view.at("avg_spread_60s").is_null() != !book.window.mean()))
+        throw std::invalid_argument("incomplete checkpoint window");
     book.bid_floor = state.at("bid_floor").as_int64();
     book.ask_ceiling = state.at("ask_ceiling").as_int64();
     restore_levels(book.bids, state.at("bids"));
