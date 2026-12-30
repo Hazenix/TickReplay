@@ -1,4 +1,5 @@
 #include "dashboard/jobs.hpp"
+#include "app/service.hpp"
 #include "recording/recording.hpp"
 #include "replay/csv.hpp"
 #include <openssl/rand.h>
@@ -118,6 +119,9 @@ Jobs::Jobs(std::string binary, const std::string& registry)
 }
 
 void Jobs::Child::launch(std::vector<std::string> args) {
+#ifdef __linux__
+    args.insert(args.end(), {"--managed-by", std::to_string(getpid())});
+#endif
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
@@ -219,11 +223,32 @@ void Jobs::Child::read_output() {
     }
 }
 
-void Jobs::poll() {
+void Jobs::Child::throttle(bool pause, size_t pressure) {
+    using namespace std::chrono;
+    bool stopped = pid <= 0 || state.contains("reason");
+    pause = pause && !stopped && state.at("state") != "done";
+    if (pause == state.at("throttled").as_bool()) return;
+    // 仅操作尚未 waitpid 回收的直接子进程，保留用户暂停和故障虚拟时钟。
+    if (!stopped && kill(pid, pause ? SIGSTOP : SIGCONT) < 0)
+        throw std::system_error(errno, std::generic_category(), "offline throttle");
+    state["throttled"] = pause;
+    if (pause) suspended = steady_clock::now();
+    else state["throttle_ms"] = duration_cast<milliseconds>(steady_clock::now() - suspended).count();
+    log_event({{"event", pause ? "offline_throttled" : stopped ? "offline_ended" : "offline_resumed"},
+               {"task_id", state.at("task_id")}, {"record", state.at("record")},
+               {"queue_percent", pressure}, {"duration_ms", pause ? 0 : state.at("throttle_ms").as_int64()}});
+}
+
+void Jobs::poll(size_t pressure) {
+    // 连续两次高水位才让行，降到四分之一后再继续，防止频繁启停。
+    if (pressure <= 25) congested = false;
+    if (high && pressure >= 75) congested = true;
+    high = pressure >= 75;
     for (auto& child : children) {
         if (child.pid <= 0) continue;
         try {
             child.read_output();
+            child.throttle(congested, pressure);
         } catch (const std::exception&) {
             child.stop("invalid child output");
         }
@@ -304,6 +329,8 @@ json::object Jobs::create(const json::object& input) {
         child.state = input;
         child.state["task_id"] = random_id();
         child.state["state"] = "starting";
+        child.state["record"] = 0;
+        child.state["throttled"] = false;
         if (input.at("mode") == "fault") child.state["moments"] = json::array{};
         child.launch(std::move(args));
     } catch (...) {
@@ -325,7 +352,7 @@ json::object Jobs::control(const json::object& input) {
             child.stop("user");
             return state;
         }
-        check(state.at("mode") == "replay");
+        check(!state.at("throttled").as_bool() && state.at("mode") == "replay");
         if (action == "seek" && input.size() == 3) {
             auto time = input.at("value").as_int64();
             check(time >= state.at("from").as_int64() && time <= state.at("to").as_int64());

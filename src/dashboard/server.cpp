@@ -98,7 +98,10 @@ struct Dashboard::Server {
         for (;;) {
             timer.expires_after(15ms);
             co_await timer.async_wait(use_awaitable);
-            jobs.poll();
+            size_t peak = 0;
+            for (auto* lane : lanes)
+                peak = std::max({peak, lane->market.pressure_percent(), lane->disk.pressure_percent()});
+            jobs.poll(peak);
         }
     }
 
