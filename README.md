@@ -51,3 +51,39 @@ build/tickreplay csv examples/snapshots.csv ETHUSDT spot UTC ms 0.5 0.01
 ```
 
 使用带表头的简单 CSV，字段中不含逗号或换行。接收 UTC 毫秒、单个市场和单个标的。最后两个参数是价量步长。不同采样点之间没有可推断的更新 ID，纯快照不可用于增量丢失实验。
+
+## 核查、定位和控制回放
+
+| 命令 | 用途 |
+|---|---|
+| `inspect DIR` | 只读扫描，报告最后可信记录、最近有效盘口、首个坏位置和未知区间。 |
+| `reindex DIR` | 校验封存记录后重建时间索引。保留旧索引为 `.bad`，不修补损坏的原始字节。 |
+| `seek DIR MS` | 按 UTC 接收毫秒查找。相同时刻按记录号排序，从最近的可用检查点继续。 |
+| `play DIR [--from MS] [--to MS] [--speed 2] [--paused]` | 单标的回放。时间范围含两端，默认原速，`--speed full` 不等待。 |
+
+```sh
+build/tickreplay inspect "$run/btc"
+build/tickreplay seek "$run/btc" 1001
+printf 'step\nstep\nstatus\nspeed full\nresume\n' | build/tickreplay play "$run/btc" --paused
+```
+
+交互模式下还可逐行输入 `pause`、`speed 0.5` 或 `stop`。查询 1001 时应看到 `valid=false`、`gap_interval=[104,105]` 和 `next_valid_record=7`。第 7 条的盘口只在收到该条后可见。检查点不兼容或校验失败时回退到更早起点。
+
+### 离线故障实验
+
+```sh
+build/tickreplay fault "$run/btc" BTCUSDT duplicate 4
+build/tickreplay fault "$run/btc" BTCUSDT delay 4 --delay-ms 2 --seed 42
+```
+
+每次实验只能选择一个已封存标的的一个增量记录号。两路视图分别在 `normal`、`fault`，`source_record` 是原始记录号，`delivery` 是实际投递号。支持 `drop`、`duplicate`、`delay`、`reorder`。调换顺序需要同轮相邻增量。缺少最后一条且没有后续证据时，实验知道发生了丢失，接收端只报告未知。
+
+还可选择 `disconnect`、`late-snapshot`、`rate-limit --retry-ms N` 和 `timeout --timeout-ms N`。先填动作和源记录号，再填可选参数。默认只用录制中的快照恢复。加 `--recovery simulated` 可使用正常路径截至当时已核实的状态生成模拟快照。报告末行列出首次分歧、失效、重新同步、快照和追平位置。耗时为虚拟毫秒，不能据此推断真实网络的故障原因或恢复时间。
+
+## 接入边界
+
+网络命令只处理公开 L2 深度。未确认使用人和服务器地区、接收、云端留存、衍生计算、私人展示及导出许可前，使用本地模拟源。真实接入需要显式选择 `--authorized-binance`。不要将真实采集结果提交到版本库。服务只访问公开市场数据域名，不需要账号、交易密钥或私有请求头。
+
+### 四项特征
+
+中间价以 `mid_twice` 保存两倍 tick 数，可表示半个 tick。价差以 tick 为单位。五档不平衡度要求两侧各有五档可信深度。60 秒均值以增量事件时间为准，用前一价差乘持续时长，截取窗口边界。预热、断线、交叉和缺侧都可能让结果为空，具体原因在 `feature_reasons`。事件时间倒退重新预热，盘口顺序仍由 ID 决定。录制、定位和回放复用相同计算。
