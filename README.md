@@ -13,6 +13,33 @@ cmake --build build -j 2
 ctest --test-dir build --output-on-failure
 ```
 
+## 一分钟试用看板
+
+```sh
+python3 examples/demo.py build/tickreplay "$(mktemp -d)/capture" --all --web 8080 > /dev/null
+```
+
+打开 [本机看板](http://127.0.0.1:8080)。用 Ctrl+C 停止。模拟采集写入新建的临时目录。另有三份演示数据，随演示进程退出清理。
+
+- 选择 `eth-minute`，创建回放，初始暂停。单步两次得到首个可信盘口。可调整倍速，或定位到 `1700000020000`，此时记录号为 22、L 为 121。刷新后可以继续操作同一任务。
+- 选择 `btc-gap`，定位到 `1001`。第 5 条显示缺少更新 104–105。单步到第 7 条，买一恢复至 99 × 6。
+- 选择 `eth-csv`，只查看 1000 和 1500 ms 两个采样点。
+
+### 登记自己的离线材料
+
+为演示命令或 `live` 命令追加 `--datasets FILE`，用本地 JSON 文件替换演示登记表。以下路径相对登记表解析。录制须是已封存的单标的目录。只登记可信的静态文件，启动时扫描一次。处理大文件会增加启动耗时。
+
+```json
+[
+  {"id":"btc","type":"recording","path":"btc","symbol":"BTCUSDT"},
+  {"id":"eth","type":"csv","path":"snapshots.csv","symbol":"ETHUSDT","market":"spot","tick":"0.5","step":"0.01"}
+]
+```
+
+看板通过 `GET /api/jobs` 获取登记结果和任务进度。`POST /api/jobs` 和 `POST /api/control` 仅接受同源 JSON 请求，使用本次服务返回的 `X-TickReplay-Session` 令牌。页面只传登记编号。最多并行 8 个离线任务，保留最近 32 个任务的状态。页面刷新保留任务，服务进程重启后任务结束。
+
+[Linux 常驻与监控](deploy/README.md)使用非特权用户。可在服务配置中设置 `TICKREPLAY_DATASETS` 指向服务可读的登记表。用 SSH 隧道访问回环端口。参见[持续采样](deploy/soak.md)和[验收记录](docs/验收记录.md)。
+
 ## 离线看一次缺口和恢复
 
 ```sh
