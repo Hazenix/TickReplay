@@ -17,6 +17,11 @@ struct Transport {
     std::chrono::milliseconds rotation = std::chrono::hours(23);
     std::chrono::steady_clock::time_point blocked_until{}, next_snapshot{};
 
+    unsigned pending_snapshots = 0;
+    void reserve_snapshot(std::chrono::steady_clock::time_point now) {
+        next_snapshot = now + std::chrono::milliseconds(fast ? 50 : 1000);
+    }
+
     void check_status(unsigned status, std::string_view retry_after);
 
     net::awaitable<std::string> get(std::string path);

@@ -24,11 +24,16 @@ std::string CheckpointTimer::encode(const Book& book, json::object view) {
     for (const auto& [record, batch] : book.recent)
         recent.emplace_back(json::array{record, batch.first, batch.last, batch.event_ms,
                                         known_levels(batch.bids), known_levels(batch.asks)});
-    return json::serialize(json::object{
+    json::object state{
         {"format", 1}, {"view", std::move(view)}, {"window", known_levels(book.window.samples)},
         {"bids", known_levels(book.bids)},
         {"asks", known_levels(book.asks)}, {"bid_floor", book.bid_floor},
-        {"ask_ceiling", book.ask_ceiling}, {"recent", std::move(recent)}});
+        {"ask_ceiling", book.ask_ceiling}, {"recent", std::move(recent)}};
+    // 补深响应可以比流快。定位到其后时也必须等下一批实际增量追平。
+    if (book.refresh)
+        state["refresh"] = json::object{{"last", book.refresh->last}, {"bids", known_levels(book.refresh->bids)},
+                                         {"asks", known_levels(book.refresh->asks)}};
+    return json::serialize(state);
 }
 
 static void restore_levels(auto& levels, const json::value& value) {
@@ -70,6 +75,13 @@ Book CheckpointTimer::restore(const json::object& state) {
     book.ask_ceiling = state.at("ask_ceiling").as_int64();
     restore_levels(book.bids, state.at("bids"));
     restore_levels(book.asks, state.at("asks"));
+    if (auto candidate = state.if_contains("refresh")) {
+        auto& refresh = book.refresh.emplace();
+        refresh.last = candidate->at("last").as_int64();
+        if (refresh.last < book.last) throw std::invalid_argument("stale checkpoint refresh");
+        restore_levels(refresh.bids, candidate->at("bids"));
+        restore_levels(refresh.asks, candidate->at("asks"));
+    }
     for (const auto& row : view.at("gaps").as_array()) {
         const auto& gap = row.as_object();
         book.gaps.push_back({gap.at("first").as_int64(), gap.at("last").as_int64(),

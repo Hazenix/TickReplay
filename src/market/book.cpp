@@ -75,6 +75,7 @@ bool Book::accept(Number incoming_connection, Number incoming_round) {
 
 void Book::invalidate(std::string error) {
     valid = loaded = false;
+    refresh.reset();
     reset_window();
     pending.clear();
     pending_levels = 0;
@@ -98,6 +99,41 @@ bool Book::conflicting(const Batch& batch, Number record) {
     return false;
 }
 
+// 比较另一份快照确实覆盖的价位，不能用冲突快照改写已经知道的总量。
+static bool agrees(const auto& known, const auto& candidate, Number boundary) {
+    if (!boundary) return true;
+    for (const auto& [price, quantity] : known) {
+        if (known.key_comp()(boundary, price)) break;
+        auto found = candidate.find(price);
+        if (found == candidate.end() || found->second != quantity) return false;
+    }
+    return true;
+}
+
+void Book::extend_depth(const Batch& delta) {
+    auto& extra = *refresh;
+    Number floor = extra.bids.empty() ? 0 : extra.bids.rbegin()->first;
+    Number ceiling = extra.asks.empty() ? 0 : extra.asks.rbegin()->first;
+    // 等真实增量跨过快照位置，才能在同一个市场位置比较两份状态。
+    // 先记下快照边界，不能让更深的零散增量扩张连续覆盖。
+    if (delta.last > extra.last) {
+        update(extra.bids, delta.bids);
+        update(extra.asks, delta.asks);
+    }
+    if (agrees(bids, extra.bids, floor) && agrees(extra.bids, bids, bid_floor)
+        && agrees(asks, extra.asks, ceiling) && agrees(extra.asks, asks, ask_ceiling)) {
+        if (floor && (!bid_floor || floor < bid_floor)) {
+            bids.merge(extra.bids);
+            bid_floor = floor;
+        }
+        if (ceiling > ask_ceiling) {
+            asks.merge(extra.asks);
+            ask_ceiling = ceiling;
+        }
+    }
+    refresh.reset();
+}
+
 std::string Book::apply(Batch batch, Number record, Number receive_ms) {
     if (!batch.snapshot && conflicting(batch, record)) {
         invalidate("conflict");
@@ -111,6 +147,18 @@ std::string Book::apply(Batch batch, Number record, Number receive_ms) {
         }
         pending.push_back(std::move(batch));
         return reason = "waiting_snapshot";
+    }
+    if (batch.snapshot && valid) {
+        if (batch.last < last || (top_bids().size() == 10 && top_asks().size() == 10)) return "covered";
+        Refresh candidate;
+        candidate.last = batch.last;
+        update(candidate.bids, batch.bids);
+        update(candidate.asks, batch.asks);
+        bool deeper_bids = !candidate.bids.empty() && (!bid_floor || candidate.bids.rbegin()->first < bid_floor);
+        bool deeper_asks = !candidate.asks.empty() && candidate.asks.rbegin()->first > ask_ceiling;
+        if (!deeper_bids && !deeper_asks) return "covered";
+        refresh = std::move(candidate);
+        return "refresh_pending";
     }
     if (batch.snapshot) {
         if (loaded || pending.empty()) return "covered";
@@ -141,6 +189,7 @@ std::string Book::apply(Batch batch, Number record, Number receive_ms) {
         }
         update(bids, queued.bids);
         update(asks, queued.asks);
+        if (refresh && queued.last >= refresh->last) extend_depth(queued);
         cursor = queued.last;
         event_ms = queued.event_ms;
     }
