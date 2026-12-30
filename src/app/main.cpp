@@ -1,0 +1,27 @@
+#include "feed/decoder.hpp"
+#include <iostream>
+
+int main(int argc, char** argv) {
+    using namespace tick;
+    Number record = 0;
+    try {
+        if ((argc == 2 || argc == 3 || argc == 5) && std::string_view(argv[1]) == "book") {
+            Instrument instrument;
+            if (argc >= 3) instrument.symbol = argv[2];
+            if (argc == 5) {
+                instrument.tick = argv[3];
+                instrument.step = argv[4];
+            }
+            Book book;
+            for (std::string line; std::getline(std::cin, line);) {
+                auto message = parse_line(line, ++record);
+                std::cout << boost::json::serialize(process(book, instrument, message)) << '\n';
+            }
+            return 0;
+        }
+        std::cerr << "usage: tickreplay book [SYMBOL [TICK STEP]]\n";
+    } catch (const std::exception& error) {
+        std::cerr << "record=" << record << " " << error.what() << '\n';
+    }
+    return 1;
+}
