@@ -196,6 +196,11 @@ struct Experiment {
 
 } // namespace
 
+void require_one_symbol(std::string_view symbol) {
+    if (symbol.empty() || symbol.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != symbol.npos)
+        throw std::invalid_argument("expected one instrument");
+}
+
 FaultPlan fault_plan(int argc, char** argv) {
     if (argc < 6) throw std::invalid_argument(
         "usage: fault DIR SYMBOL ACTION RECORD [--from MS] [--to MS] [--seed N] "
@@ -231,8 +236,7 @@ void run_fault(const FaultPlan& plan, const FaultVisitor& emit) {
     if (plan.action == "rate-limit" && !plan.retry_ms) throw std::invalid_argument("expected positive retry duration");
     if (!disconnects(plan.action) && plan.action != "drop" && plan.action != "duplicate" && plan.action != "delay"
         && plan.action != "reorder") throw std::invalid_argument("unknown fault action");
-    if (plan.symbol.empty() || plan.symbol.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != plan.symbol.npos)
-        throw std::invalid_argument("expected one instrument");
+    require_one_symbol(plan.symbol);
     bool found = false, successor = false;
     Number end = 0, connection = 0, round = 0;
     // 固定本次任务的封存边界，随后开放的新段不进入本次实验。
