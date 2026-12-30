@@ -8,13 +8,31 @@
 <body>
 <header>
   <div class="brand"><svg viewBox="0 0 30 30" aria-hidden="true"><path d="M2 14h5l5-11 6 24 5-13h5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>TickReplay</div>
-  <nav aria-label="模式"><button data-mode="live" aria-pressed="true">实时行情</button></nav>
+  <nav aria-label="模式"><button data-mode="live" aria-pressed="true">实时行情</button><button data-mode="replay" aria-pressed="false">历史回放</button></nav>
   <div class="status"><span id="source"></span><span id="link" role="status">正在连接</span></div>
 </header>
 <main>
   <section id="selection"><div id="symbols" class="tabs" aria-label="标的"></div>
     <div class="id">采集批次 <b id="task">—</b><span id="clock"></span></div>
   </section>
+  <article id="offline" hidden>
+    <form id="plan">
+      <label>登记数据<select id="dataset" required></select></label>
+      <label>起点 · UTC ms<input id="from" type="number" required></label>
+      <label>终点 · UTC ms<input id="to" type="number" required></label>
+      <button id="create" type="submit">创建回放</button>
+    </form>
+    <div id="ranges" class="muted"></div>
+    <div id="controls" hidden>
+      <select id="tasks" aria-label="离线任务"></select>
+      <button data-action="resume">播放</button><button data-action="pause">暂停</button><button data-action="step">单步</button>
+      <select id="speed" aria-label="倍速"><option value="0.1">0.1×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="10">10×</option><option value="full">全速</option></select>
+      <input id="target" type="number" aria-label="定位 UTC ms"><button data-action="seek">定位</button>
+      <button data-action="stop" class="sell">停止</button>
+    </div>
+    <div id="progress" role="status" hidden></div>
+    <div id="warning" class="warn" role="alert" hidden></div>
+  </article>
   <div id="alert" role="alert" hidden></div>
   <section class="board">
     <article class="ladder">
@@ -30,7 +48,7 @@
         <div id="depth"></div>
       </article>
       <article>
-        <h2>盘口特征 <small>最近观测 · 事件时间</small></h2>
+        <h2>盘口特征 <small>最近观测 · 事件时间 UTC</small></h2>
         <div id="features"></div>
       </article>
     </div>

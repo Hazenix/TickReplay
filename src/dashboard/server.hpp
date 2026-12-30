@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <memory>
 #include <vector>
 
@@ -10,7 +11,7 @@ class Dashboard {
     struct Server;
     std::unique_ptr<Server> server;
 public:
-    Dashboard(unsigned short port, const std::vector<Lane*>& lanes);
+    Dashboard(unsigned short port, const std::vector<Lane*>& lanes, const std::string& binary, const std::string& registry);
     ~Dashboard();
 };
 

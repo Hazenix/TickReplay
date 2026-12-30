@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id)
 const html = value => String(value ?? '—').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const number = (n, digits=4) => n == null ? '—' : n.toLocaleString('en-US',{maximumFractionDigits:digits})
-const clock = ms => ms ? new Date(ms).toISOString().slice(11,19) : '—'
+const clock = ms => ms!=null ? new Date(ms).toISOString().slice(11,19) : '—'
 const scaled = (value,unit) => value == null ? null : value * Number(unit || 1)
 const status = (ok, yes, no) => '<span class="'+(ok?'buy':'warn')+'">'+(ok?yes:no)+'</span>'
 const sourceLabel = {mock:'合成行情',synthetic:'合成录制',binance_spot:'Binance 现货',external_snapshot:'外部快照'}
@@ -16,18 +16,18 @@ function observe(v, time) {
   }
   const prior=h.last
   const log = (at,label) => h.log.unshift([at,label])
-  const breakLine = !v.valid || v.time_reversed || (prior && (prior.sync_round!==v.sync_round ||
+  const breakLine = !v.valid || v.time_reversed || v.recording_gap_first && v.record!==prior?.record || (prior && (prior.sync_round!==v.sync_round ||
     prior.active_connection!==v.active_connection || prior.gap_count!==v.gap_count))
-  if (breakLine && h.samples.at(-1)) h.samples.push(null)
+  if ((breakLine || v.sample_ms!=null && v.record!==prior?.record) && h.samples.at(-1)) h.samples.push(null)
   if (prior?.gap_count !== v.gap_count && v.gaps?.length) {
     const gap=v.gaps.at(-1)
     log(gap.receive_ms,'行情缺口 '+gap.first+'–'+gap.last+' · 最后可信 L '+gap.L)
   }
   if (!prior || prior.valid!==v.valid || breakLine && v.valid)
-    log(time, v.valid ? '盘口已同步 · L '+v.L : '盘口不可用 · '+(v.reason||'等待快照'))
+    log(time, v.sample_ms!=null ? '外部快照 · '+v.snapshot_id : v.valid ? '盘口已同步 · L '+v.L : '盘口不可用 · '+(v.reason||'等待快照'))
   if (prior?.recording!==v.recording && v.recording)
     log(time,v.recording==='recording'?'录制正常':'录制中断 · '+v.recording_error)
-  if (v.valid && (prior?.version!==v.version || v.sample_ms!==prior?.sample_ms))
+  if (v.valid && (prior?.version!==v.version || v.sample_ms!=null && v.record!==prior?.record))
     h.samples.push(v)
   h.last=v
   if (h.samples.length>240) h.samples.splice(0,h.samples.length-240)
@@ -109,7 +109,9 @@ function renderBook(v,h) {
     ['imbalance5','前五档不平衡度','#bd9bff'],['avg_spread_60s','60 秒平均价差','#f7b666']
   ].map(([key,title,color])=>{
     const value=v.valid?v[key]:null
-    const label=value==null?'—':key==='imbalance5'?number(value*100,2)+'%':price(value)
+    const average=scaled(value,v.tick)
+    const label=value==null?'—':key==='imbalance5'?number(value*100,2)+'%':
+      key==='avg_spread_60s'?number(average,average>=0.001?4:9):price(value)
     const caption=value==null?(key==='avg_spread_60s'&&v.warming?'预热中':'暂无有效值'):key==='imbalance5'?'买卖量占比':'USDT'
     const sampleTime=row=>clock(row?.feature_event_ms || row?.sample_ms)
     return '<div class="feature"><div>'+title+'<span>'+caption+'</span></div><b>'+label+'</b>'+
@@ -118,6 +120,7 @@ function renderBook(v,h) {
   $('timeline').innerHTML=h.log.map(([at,note])=>'<li><time>'+clock(at)+' UTC</time>'+html(note)+'</li>').join('')
   const errors=[]
   if (!v.valid) errors.push('盘口已失效，暂停报价 · '+(v.reason||'等待同步'))
+  if (!v.valid && v.unknown) errors.push('录制缺口 #'+v.unknown.join('–')+' · 下一位置 #'+(v.next_valid_record??'未知'))
   if (v.recording==='interrupted') errors.push('录制中断 · '+v.recording_error+' · 未确认 '+v.recording_missing+' 条')
   $('alert').textContent=errors.join('　')
   $('alert').hidden=!errors.length
@@ -178,6 +181,10 @@ async function connect() {
     setTimeout(()=>{if (generation===epoch) connect()},1000)
   }
   try {
+    if (mode!=='live') {
+      await connectOffline(generation,retry)
+      return
+    }
     const res=await fetch('/api/live',{cache:'no-store',signal:AbortSignal.timeout(3000)})
     if (!res.ok) throw Error()
     const frame=await res.json()
@@ -189,5 +196,155 @@ async function connect() {
   } catch { retry() }
 }
 setInterval(()=>{if (seenAt && Date.now()-seenAt>2500){disconnect();connect()}},500)
-window.onresize=()=>{if (mode==='live') selectSymbol(symbol)}
-connect()
+window.onresize=()=>selectSymbol(symbol)
+
+let registry, taskId
+const stateLabel={starting:'读取中',paused:'已暂停',running:'播放中',done:'已结束',stopped:'已停止',failed:'失败'}
+function warn(text='') {
+  $('warning').textContent=text
+  $('warning').hidden=!text
+}
+function resetBook() {
+  latest=null
+  seenAt=0
+  series.clear()
+  $('source').textContent=''
+  $('link').textContent='正在连接'
+  $('progress').hidden=$('controls').hidden=true
+  renderBook({valid:false},{samples:[],log:[]})
+  $('alert').hidden=true
+}
+function chooseMode(next) {
+  mode=next
+  localStorage.setItem('tick.mode',mode)
+  for (const button of document.querySelectorAll('[data-mode]'))
+    button.setAttribute('aria-pressed',button.dataset.mode===mode)
+  $('selection').hidden=$('operations').firstElementChild.hidden=mode!=='live'
+  $('offline').hidden=mode==='live'
+  taskId=localStorage.getItem('tick.'+mode)
+  resetBook()
+  warn()
+  connect()
+}
+for (const button of document.querySelectorAll('[data-mode]'))
+  button.onclick=()=>chooseMode(button.dataset.mode)
+
+function dataset() {return registry.datasets.find(d=>d.id===$('dataset').value)}
+function selectDataset() {
+  const current=dataset()
+  $('create').disabled=!current
+  $('from').disabled=$('to').disabled=!current
+  if (!current) {
+    $('ranges').textContent='暂无可回放的登记数据。请在本机登记已封存的深度录制或 L2 快照 CSV。'
+    return
+  }
+  for (const key of ['from','to']) {
+    $(key).min=current.from
+    $(key).max=current.to
+    $(key).value=current[key]
+  }
+  const notes=['可回放 '+current.from+'–'+current.to+' ms']
+  if (current.samples) {
+    notes[0]='仅可见 '+current.count+' 个采样点 · '+current.samples.slice(0,16).join('、')+(current.count>16?'…':'')+' ms'
+  }
+  if (current.unknown) notes.push('待确认尾段 #'+current.unknown[0]+'–'+(current.unknown[1]??'未知'))
+  for (const [first,last] of current.recording_gaps||[]) notes.push('录制缺口 #'+first+'–'+last)
+  for (const gap of current.gaps||[]) notes.push('行情缺口 #'+gap.record+' · 更新 '+gap.first+'–'+gap.last)
+  $('ranges').textContent=notes.join('　｜　')
+}
+$('dataset').onchange=selectDataset
+
+function showJob(frame) {
+  if (mode!==frame.mode || frame.task_id!==taskId || frame.symbol!==symbol) return
+  if (latest?.revision>=frame.revision) return
+  latest=frame
+  seenAt=Date.now()
+  $('link').textContent='已连接'
+  $('link').className='buy'
+  $('source').textContent=sourceLabel[registry.datasets.find(d=>d.id===frame.dataset)?.source]||'历史数据'
+  $('controls').hidden=$('progress').hidden=false
+  $('progress').textContent=frame.symbol+'　'+stateLabel[frame.state]+'　记录 #'+(frame.record??'—')+
+    '　虚拟时间 '+(frame.record?frame.virtual_ms:'—')+' ms　区间 '+frame.from+'–'+frame.to+
+    (frame.reason?'　'+(frame.reason==='user'?'手动停止':frame.reason):'')
+  for (const field of $('controls').querySelectorAll('button,input,#speed'))
+    field.disabled=!['paused','running','starting'].includes(frame.state)
+  if (frame.speed!=null && document.activeElement!==$('speed')) $('speed').value=frame.speed
+  if (frame.view) {
+    const v=frame.view
+    if (v.symbol!==symbol || v.task_id!==taskId || v.mode!==mode) return
+    if (series.get(symbol)?.last?.record>v.record) series.clear()
+    renderBook(v,observe(v,v.receive_ms))
+  }
+}
+
+async function connectOffline(generation,retry) {
+  const response=await fetch('/api/jobs',{cache:'no-store',signal:AbortSignal.timeout(3000)})
+  if (!response.ok) throw Error()
+  const state=await response.json()
+  if (generation!==epoch) return
+  registry=state
+  warn(registry.rejected.map(d=>d.id+(d.type==='csv'?' 未通过 L2 快照校验，成交或 K 线无法重建深度。':' 无可用的封存深度。')).join('　'))
+  const jobs=registry.jobs.filter(job=>job.mode===mode)
+  const job=jobs.find(item=>item.task_id===taskId) || jobs.at(-1)
+  $('dataset').replaceChildren(...registry.datasets.map(d=>new Option(d.symbol+' · '+d.id+(d.type==='csv'?' · 快照':''),d.id)))
+  $('tasks').replaceChildren(...jobs.map(task=>new Option(task.symbol+' · '+task.dataset+' · '+task.task_id.slice(0,8),task.task_id)))
+  if (job) $('dataset').value=job.dataset
+  selectDataset()
+  if (!job) {
+    $('link').className='buy'
+    $('link').textContent='已连接'
+    return
+  }
+  taskId=job.task_id
+  localStorage.setItem('tick.'+mode,taskId)
+  symbol=job.symbol
+  $('tasks').value=taskId
+  $('target').min=job.from
+  $('target').max=job.to
+  $('target').value=job.virtual_ms||job.from
+  showJob(job)
+  feed=new EventSource('/events?task_id='+encodeURIComponent(taskId))
+  feed.onmessage=e=>{if (generation===epoch) showJob(JSON.parse(e.data))}
+  feed.onerror=retry
+}
+
+function openTask(id) {
+  taskId=id
+  resetBook()
+  warn()
+  connect()
+}
+$('tasks').onchange=()=>openTask($('tasks').value)
+
+async function post(route,body) {
+  const response=await fetch('/api/'+route,{method:'POST',headers:{'Content-Type':'application/json',
+    'X-TickReplay-Session':registry.session},body:JSON.stringify(body),signal:AbortSignal.timeout(4000)})
+  if (!response.ok) throw Error()
+  return response.json()
+}
+$('plan').onsubmit=async event=>{
+  event.preventDefault()
+  const generation=epoch
+  const current=dataset()
+  $('create').disabled=true
+  try {
+    const job=await post('jobs',{mode,dataset:current.id,symbol:current.symbol,from:$('from').valueAsNumber,to:$('to').valueAsNumber})
+    if (generation===epoch) openTask(job.task_id)
+  } catch {
+    if (generation===epoch) warn('未能确认创建结果。请刷新查看已有任务，检查登记数据、时间范围和会话。')
+  } finally {if (generation===epoch) $('create').disabled=false}
+}
+async function control(action,value) {
+  const generation=epoch
+  warn()
+  try {
+    await post('control',{task_id:taskId,action,value})
+    if (generation===epoch && action==='seek') series.clear()
+  } catch {
+    if (generation===epoch) warn('操作失败，请检查任务状态、时间范围和会话。')
+  }
+}
+$('speed').onchange=()=>control('speed',$('speed').value)
+for (const button of $('controls').querySelectorAll('button'))
+  button.onclick=()=>control(button.dataset.action,button.dataset.action==='seek'?$('target').valueAsNumber:undefined)
+chooseMode(localStorage.getItem('tick.mode')==='replay'?'replay':'live')

@@ -1,4 +1,5 @@
 #include "replay/play.hpp"
+#include "replay/csv.hpp"
 #include "recording/recording.hpp"
 #include <chrono>
 #include <iostream>
@@ -21,6 +22,7 @@ double speed_value(std::string_view value) {
 
 struct EndRange {};
 struct Stopped {};
+struct Seek { Number ms; };
 
 struct Playback {
     const std::string task_id = std::to_string(::getpid()) + "-" +
@@ -53,6 +55,7 @@ struct Playback {
                 auto line = commands.substr(0, end);
                 commands.erase(0, end + 1);
                 if (line == "stop") throw Stopped{};
+                if (line.starts_with("seek ")) throw Seek{units(line.substr(5), "1")};
                 if (line == "pause") paused = true;
                 else if (line == "resume") paused = false;
                 else if (line == "step") {
@@ -88,11 +91,14 @@ struct Playback {
         }
     }
 
-    void deliver(const Message& msg, json::object view) {
-        if (!record && paused) output(state());
-        wait_for_event(record && msg.receive_ms > virtual_ms ? msg.receive_ms - virtual_ms : 0);
-        record = msg.record;
-        virtual_ms = msg.receive_ms;
+    void deliver(json::object view, bool positioned) {
+        auto receive = view.at("receive_ms").as_int64();
+        if (!positioned) {
+            if (!record && paused) output(state());
+            wait_for_event(record && receive > virtual_ms ? receive - virtual_ms : 0);
+        }
+        record = view.at("record").as_int64();
+        virtual_ms = receive;
         output(state(), std::move(view));
     }
 };
@@ -101,10 +107,17 @@ struct Playback {
 
 int play_command(int argc, char** argv) {
     Playback task;
+    std::vector<json::object> samples;
     Number from = 0, to = std::numeric_limits<Number>::max();
     if (argc < 3) throw std::invalid_argument("usage: play DIR [--from MS] [--to MS] [--speed N|full] [--paused]");
     for (int i = 3; i < argc; ++i) {
         std::string_view key = argv[i];
+        if (key == "--csv" && i + 4 < argc && samples.empty()) {
+            Instrument instrument{argv[i+1], argv[i+3], argv[i+4]};
+            samples = read_csv(argv[2], instrument, argv[i+2], "UTC", "ms");
+            i += 4;
+            continue;
+        }
         if (key == "--paused") {
             task.paused = true;
             continue;
@@ -116,18 +129,61 @@ int play_command(int argc, char** argv) {
         else throw std::invalid_argument("invalid play option");
     }
     if (from > to) throw std::invalid_argument("invalid playback range");
-    Book book;
-    try {
-        read_recording(argv[2], [&](const Header& header, const Message& msg) {
-            if (msg.receive_ms > to) throw EndRange{};
-            // 区间前的消息仅用于恢复同步状态和预热，不参与等待或展示。
-            auto view = recorded_view(book, header, msg);
-            if (msg.receive_ms >= from) task.deliver(msg, std::move(view));
-        });
-    } catch (Stopped&) {
-        task.output("stopped");
-        return 0;
-    } catch (EndRange&) {}
+    Number target = -1;
+    for (;;) {
+        Book book;
+        auto accept = [&](json::object view) {
+            auto time = view.at("receive_ms").as_int64();
+            if (time >= from && time > target) task.deliver(std::move(view), false);
+        };
+        try {
+            if (!samples.empty()) {
+                Number index = 0;
+                for (auto sample : samples) {
+                    if (sample.at("sample_ms").as_int64() > to) break;
+                    sample["record"] = ++index;
+                    sample["receive_ms"] = sample.at("sample_ms");
+                    accept(std::move(sample));
+                }
+            } else read_recording(argv[2], [&](const Header& header, const Message& msg) {
+                if (msg.receive_ms > to) throw EndRange{};
+                // 定位也从可信起点重建，跳过等待，不跳过预热和同步。
+                accept(recorded_view(book, header, msg));
+            });
+        } catch (Seek request) {
+            if (request.ms < from || request.ms > to) throw std::invalid_argument("seek out of range");
+            task.paused = true;
+            target = request.ms;
+            json::object position;
+            if (samples.empty()) {
+                // 定位与 CLI 使用相同检查点及缺口边界。恢复播放再重建完整状态。
+                position = seek_recording(argv[2], target);
+                position.erase("known_bids");
+                position.erase("known_asks");
+                if (auto last = position.if_contains("last_verified")) {
+                    position["record"] = *last;
+                    position["receive_ms"] = target;
+                }
+            } else {
+                Number index = 0;
+                for (const auto& sample : samples) {
+                    ++index;
+                    if (sample.at("sample_ms") == target) {
+                        position = sample;
+                        position["record"] = index;
+                        position["receive_ms"] = target;
+                    }
+                }
+                if (position.empty()) throw std::invalid_argument("expected snapshot sample time");
+            }
+            task.deliver(std::move(position), true);
+            continue;
+        } catch (Stopped&) {
+            task.output("stopped");
+            return 0;
+        } catch (EndRange&) {}
+        break;
+    }
     if (!task.record) throw std::runtime_error("no verified records in range");
     task.output("done");
     return 0;
