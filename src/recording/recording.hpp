@@ -5,12 +5,15 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 
 namespace tick {
 
 struct Header {
     Instrument instrument;
     std::string batch, source;
+    std::shared_ptr<const Book> anchor;
+    Number gap_first = 0, gap_last = 0;
 };
 
 struct SegmentLimits {
@@ -23,10 +26,13 @@ class Recorder {
 public:
     Recorder(std::filesystem::path dir, Instrument instrument, std::string batch, std::string source,
              SegmentLimits limits = {});
+    Recorder(std::filesystem::path dir, Header header, const Message& next, const std::string& anchor,
+             Number gap_first, Number since_ms, std::string reason);
     void append(const Message&, bool acknowledge_write = true);
     void confirm(Number record, std::string checkpoint = {});
     void poll(Number mono_ms);
     void finish();
+    Number published() const { return sealed; }
     Number verified() const { return std::min(durable, processed); }
 
 private:
@@ -40,7 +46,7 @@ private:
     std::deque<Segment> waiting;
     std::map<Number, std::string> checkpoints;
     Number first = 0, last = 0, started = 0, synced = 0;
-    Number written = 0, durable = 0, processed = 0;
+    Number written = 0, durable = 0, processed = 0, sealed = 0;
 
     void flush(Number mono_ms);
     void rotate(Number mono_ms);

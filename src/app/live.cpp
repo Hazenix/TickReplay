@@ -229,6 +229,15 @@ int live_command(int argc, char** argv) {
         else if (mock && key == "--mock-dns-error") transport.fail_dns = true;
         else if (mock && key == "--mock-market-limit") limits.market_capacity = positive(4096);
         else if (mock && key == "--mock-market-ms") limits.market_delay_ms = positive(5000);
+        else if (mock && key == "--mock-outage") {
+            if (++i >= argc) throw std::invalid_argument("missing storage failure");
+            limits.failure = argv[i];
+            limits.stop_at = positive(1000000000);
+            limits.resume_at = positive(1000000000);
+            if (limits.stop_at >= limits.resume_at || (limits.failure != "low_space" &&
+                limits.failure != "disk_full" && limits.failure != "sync_failed"))
+                throw std::invalid_argument("invalid mock storage failure or interval");
+        }
         else if (mock && key == "--mock-disk-limit") limits.disk_capacity = positive(4096);
         else if (mock && key == "--mock-disk-ms") limits.disk_delay_ms = positive(5000);
         else if (mock && key == "--rotate-ms") transport.rotation = milliseconds(positive(86400000));

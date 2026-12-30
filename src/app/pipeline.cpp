@@ -18,11 +18,14 @@ Number Lane::elapsed_us() const {
     return duration_cast<microseconds>(Clock::now() - started).count();
 }
 
-void Lane::interrupt(std::string cause) {
+void Lane::interrupt(std::string cause, Number record, Number receive_ms) {
     {
         std::lock_guard lock(publication);
         if (!disk_error.empty()) return;
         disk_error = cause;
+        interrupted_at = record;
+        lost_since_ms = receive_ms;
+        first_lost = record;
     }
     std::cerr << header.instrument.symbol << " recording interrupted: " << cause << std::endl;
 }
@@ -38,14 +41,13 @@ bool Lane::enqueue(const SharedMessage& message) {
     received = message->record;
     if (message->type == "disconnect") revoke(*message, message->raw);
     if (!disk.push(message)) {
-        ++disk_drops;
-        interrupt("disk_queue_full");
+        interrupt("disk_queue_full", message->record, message->receive_ms);
     }
     disk_peak = std::max({size_t{1}, disk_peak.load(), disk.size()});
     if (!market.push(message)) {
         revoke(*message, "market_queue_full");
         ++market_drops;
-        interrupt("unconfirmed_market");
+        interrupt("unconfirmed_market", message->record, message->receive_ms);
         return false;
     }
     market_peak = std::max({size_t{1}, market_peak.load(), market.size()});
@@ -55,6 +57,7 @@ bool Lane::enqueue(const SharedMessage& message) {
 json::object Lane::view() {
     std::shared_ptr<const json::object> saved;
     std::string invalid_reason, recording_error;
+    Number gap_first, gap_last, missing;
     {
         std::lock_guard lock(publication);
         saved = latest;
@@ -64,6 +67,9 @@ json::object Lane::view() {
                 invalid_reason = reason;
         }
         recording_error = disk_error;
+        gap_first = first_lost;
+        gap_last = disk_error.empty() ? last_lost : received.load();
+        missing = disk_drops.load() + (disk_error.empty() ? 0 : std::max<Number>(0, gap_last - gap_first + 1));
     }
     json::object out = saved ? *saved : json::object{{"symbol", header.instrument.symbol},
         {"batch", header.batch}, {"source", header.source}, {"valid", false}, {"reason", "starting"}};
@@ -80,7 +86,12 @@ json::object Lane::view() {
     out["market_peak"] = market_peak.load();
     out["disk_peak"] = disk_peak.load();
     out["market_drops"] = market_drops.load();
-    out["recording_missing"] = disk_drops.load();
+    out["disk_free_bytes"] = disk_free_bytes.load();
+    out["recording_missing"] = missing;
+    if (gap_first) {
+        out["recording_gap_first"] = gap_first;
+        out["recording_gap_last"] = gap_last;
+    }
     out["recording"] = recording_error.empty() ? "recording" : "interrupted";
     out["recording_error"] = recording_error;
     out["verified"] = verified.load();
@@ -98,13 +109,28 @@ bool Lane::process_batch(bool draining) {
         auto before = elapsed_us();
         bool was_valid = book.valid;
         auto previous_round = book.sync_round;
+        std::string anchor;
+        if (need_anchor && book.valid && latest && message->type == "delta" &&
+            latest->at("record").as_int64() == message->record - 1) {
+            // 保留实时窗口，恢复点的历史窗口必须从可核实的输入重新预热。
+            auto copy = book;
+            auto view = *latest;
+            copy.reset_window();
+            add_features(view, &copy);
+            anchor = CheckpointTimer::encode(copy, std::move(view));
+        }
         auto current = recorded_view(book, header, *message);
         auto committed = elapsed_us();
         current.erase("raw");
-        auto checkpoint = checkpoints.capture(book, current);
-        if (!results.push(std::make_shared<const Message>(Message{message->record, 0, 0, 0,
-                                                                   "confirm", std::move(checkpoint)})))
-            interrupt("result_queue_full");
+        bool restart = !anchor.empty() && current.at("disposition") == "applied";
+        if (restart) resumed_event_ms = book.feature_event_ms;
+        std::string checkpoint;
+        if (restart) checkpoint = std::move(anchor);
+        else if (resumed_event_ms < 0 || book.feature_event_ms - resumed_event_ms >= 60'000)
+            checkpoint = checkpoints.capture(book, current);
+        if (!results.push(std::make_shared<const Message>(Message{message->record, message->receive_ms,
+                0, 0, restart ? "resume" : "confirm", std::move(checkpoint)})))
+            interrupt("result_queue_full", message->record, message->receive_ms);
 
         bool need = current.at("disposition") == "waiting_snapshot" || current.at("disposition") == "old_snapshot";
         if ((need && !waiting) || current.at("disposition") == "old_snapshot" ||
@@ -150,23 +176,85 @@ bool Lane::process_batch(bool draining) {
     return worked;
 }
 
+bool Lane::space_available(Number record) {
+    auto now = elapsed_us();
+    if (now >= next_probe) {
+        auto path = dir;
+        while (!path.empty() && !std::filesystem::exists(path)) path = path.parent_path();
+        disk_free_bytes = std::filesystem::space(path.empty() ? "." : path).available;
+        next_probe = now + 1'000'000;
+    }
+    if (limits.stop_at && record >= limits.stop_at && record < limits.resume_at) return false;
+    return disk_free_bytes >= 128 * 1024 * 1024;
+}
+
+void Lane::resume(const Message& message, const Message& confirmation) {
+    if (confirmation.type != "resume" || message.record <= first_lost) return;
+    recorder.emplace(dir, header, message, confirmation.raw, first_lost, lost_since_ms, disk_error);
+    verified = recorder->verified();
+    {
+        std::lock_guard lock(publication);
+        last_lost = message.record - 1;
+        disk_drops += last_lost - first_lost + 1;
+        interrupted_at = 0;
+        disk_error.clear();
+        need_anchor = false;
+    }
+    failed = false;
+    std::cerr << header.instrument.symbol << " recording resumed record=" << message.record << std::endl;
+}
+
 bool Lane::write_batch(bool draining) {
     if (!ready || (!draining && elapsed_us() < next_disk)) return false;
     bool worked = false;
+    Number position = received, time = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
     try {
         for (int count = 0; count < 16; ++count) {
-            auto message = disk.pop();
-            auto confirmation = results.pop();
-            if (!message && !confirmation) break;
-            worked = true;
-            if (failed) {
-                if (message) ++disk_drops;
-                continue;
+            if (!pending_raw) pending_raw = disk.pop();
+            if (!pending_result) pending_result = results.pop();
+            if (!pending_raw && !pending_result) break;
+            const auto& input = pending_raw ? *pending_raw : *pending_result;
+            position = input.record;
+            time = input.receive_ms;
+            bool available = space_available(position);
+            if (!available && !failed)
+                interrupt(limits.stop_at && position >= limits.stop_at && position < limits.resume_at
+                           ? limits.failure : "low_space", position, time);
+            auto boundary = interrupted_at.load();
+            if (!failed && boundary && position >= boundary) {
+                failed = true;
+                // 在旧段结束处重读校验，未核实的尾巴不与新起点连接。
+                if (recorder) {
+                    recorder->finish();
+                    verified = recorder->published();
+                    recorder.reset();
+                }
+                std::lock_guard lock(publication);
+                first_lost = verified + 1;
             }
-            if (!recorder) recorder.emplace(dir, header.instrument, header.batch, header.source);
-            if (message) recorder->append(*message);
-            if (confirmation) recorder->confirm(confirmation->record, confirmation->raw);
-            if (!draining && limits.disk_delay_ms) {
+            if (failed) {
+                need_anchor = available;
+                // 只在恢复时配对原始输入与确认，防止把独立起点接到另一条增量。
+                if (available && (!pending_raw || !pending_result) && !draining) break;
+                if (pending_raw && pending_result && pending_raw->record == pending_result->record) {
+                    if (available) resume(*pending_raw, *pending_result);
+                    pending_raw.reset();
+                    pending_result.reset();
+                } else if (!pending_result || (pending_raw && pending_raw->record < pending_result->record)) {
+                    pending_raw.reset();
+                } else {
+                    pending_result.reset();
+                }
+            } else {
+                if (!recorder) recorder.emplace(dir, header.instrument, header.batch, header.source);
+                if (pending_raw) recorder->append(*pending_raw);
+                if (pending_result) recorder->confirm(pending_result->record,
+                    pending_result->type == "confirm" ? pending_result->raw : std::string{});
+                pending_raw.reset();
+                pending_result.reset();
+            }
+            worked = true;
+            if (!failed && !draining && limits.disk_delay_ms) {
                 next_disk = elapsed_us() + limits.disk_delay_ms * 1000;
                 break;
             }
@@ -176,8 +264,14 @@ bool Lane::write_batch(bool draining) {
             verified = recorder->verified();
         }
     } catch (const std::exception& error) {
+        if (recorder) verified = recorder->published();
+        recorder.reset();
+        pending_raw.reset();
+        pending_result.reset();
         failed = true;
-        interrupt(error.what());
+        interrupt(error.what(), verified + 1, time);
+        std::lock_guard lock(publication);
+        first_lost = verified + 1;
     }
     return worked;
 }
@@ -188,7 +282,8 @@ void Lane::finish() {
         recorder->finish();
         verified = recorder->verified();
     } catch (const std::exception& error) {
-        interrupt(error.what());
+        verified = recorder->published();
+        interrupt(error.what(), verified + 1, duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
     }
 }
 

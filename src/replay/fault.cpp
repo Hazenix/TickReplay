@@ -111,6 +111,12 @@ struct Experiment {
             }
         }
         if (now < plan.from) return;
+        if (header.anchor && source.record == header.gap_last + 1) {
+            for (auto* view : {&original, &observed}) {
+                (*view)["recording_gap_first"] = header.gap_first;
+                (*view)["recording_gap_last"] = header.gap_last;
+            }
+        }
         compare(source, now, delivered);
         emit({{"kind", "event"}, {"mode", "fault"}, {"symbol", plan.symbol},
               {"batch", header.batch}, {"source", header.source}, {"action", action},
@@ -127,6 +133,11 @@ struct Experiment {
 
     void accept(const Header& metadata, const Message& msg) {
         header = metadata;
+        if (header.anchor && msg.record == header.gap_last + 1) {
+            if (pending) throw std::invalid_argument("cannot carry delayed delivery across recording outage");
+            normal = receiver = *header.anchor;
+            old_snapshot.reset();
+        }
         if (pending && plan.action == "delay" && due <= msg.receive_ms) release(due);
         original = process(normal, header.instrument, msg);
         if (msg.record != plan.record) {

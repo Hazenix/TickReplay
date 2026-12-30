@@ -224,6 +224,35 @@ void check_status(const json::object& info, const Header& header, Number first) 
             && metadata(header) == metadata(parse_header(info)), "invalid manifest range or identity");
 }
 
+// .resume 是跨越录制断档的唯一依据，原始记录号保持不变。
+Header initial_header(const fs::path& dir) {
+    return parse_header(load_status(dir / (fs::exists(dir / "1.resume") ? "1.resume" : "1.json")));
+}
+
+void restore_start(const fs::path& dir, Header& header, Number& first, const json::object& link) {
+    auto next = link.at("next").as_int64();
+    require(metadata(parse_header(link)) == metadata(header) && link.at("first") == first &&
+            next > first && fs::exists(file_for(dir, next, ".json")), "invalid resume boundary");
+    auto path = file_for(dir, next, ".start");
+    auto size = fs::file_size(path);
+    require(size <= max_frame, "resume checkpoint too large");
+    std::ifstream file(path, std::ios::binary);
+    std::string bytes(size, '\0');
+    require(file.read(bytes.data(), size) && link.at("anchor_crc32c") == crc(bytes),
+            "resume checkpoint CRC32C mismatch");
+    auto state = json::parse(bytes).as_object();
+    const auto& view = state.at("view").as_object();
+    require(view.at("record") == next - 1 && view.at("batch").as_string() == header.batch &&
+            view.at("symbol").as_string() == header.instrument.symbol &&
+            view.at("source").as_string() == header.source &&
+            view.at("tick").as_string() == header.instrument.tick &&
+            view.at("step").as_string() == header.instrument.step, "resume checkpoint identity mismatch");
+    header.anchor = std::make_shared<const Book>(CheckpointTimer::restore(state));
+    header.gap_first = first;
+    header.gap_last = next - 1;
+    first = next;
+}
+
 } // namespace
 
 Recorder::Recorder(fs::path dir, Instrument instrument, std::string batch, std::string source,
@@ -233,6 +262,38 @@ Recorder::Recorder(fs::path dir, Instrument instrument, std::string batch, std::
     units("0", instrument.step);
     require(limits.bytes > 0 && limits.duration_ms > 0 && limits.wait_ms >= 0, "invalid segment limits");
     require(fs::create_directories(dir), "recording directory exists");
+}
+
+Recorder::Recorder(fs::path dir, Header metadata_header, const Message& next,
+                   const std::string& anchor, Number gap_first, Number since_ms, std::string reason)
+    : dir(dir), header(std::move(metadata_header)) {
+    require(next.record > gap_first && next.type == "delta", "invalid resume delta");
+    fs::create_directories(dir);
+    auto start_path = file_for(dir, next.record, ".start");
+    auto link_path = file_for(dir, gap_first, ".resume");
+    require(!fs::exists(start_path) && !fs::exists(link_path) &&
+            !fs::exists(file_for(dir, next.record, ".bin")), "recording already exists");
+    require(anchor.size() <= max_frame, "resume checkpoint too large");
+    auto state = json::parse(anchor).as_object();
+    auto book = CheckpointTimer::restore(state);
+    require(state.at("view").at("record") == next.record - 1 &&
+            process(book, header.instrument, next).at("disposition") == "applied",
+            "resume delta does not bridge checkpoint");
+    // 起点必须先持久化。第一批增量和处置都确认后才原子开放这段历史。
+    atomic_write(start_path, anchor);
+    last = written = durable = processed = next.record - 1;
+    append(next);
+    confirm(next.record);
+    finish();
+    auto link = metadata(header);
+    link["first"] = gap_first;
+    link["next"] = next.record;
+    link["since_ms"] = since_ms;
+    link["until_ms"] = next.receive_ms;
+    link["reason"] = std::move(reason);
+    link["anchor_crc32c"] = crc(anchor);
+    link["crc32c"] = crc(json::serialize(link));
+    atomic_write(link_path, json::serialize(link));
 }
 
 void Recorder::append(const Message& msg, bool acknowledge_write) {
@@ -303,6 +364,7 @@ void Recorder::publish(Number mono_ms, bool done) {
         }
         save_status(dir, header, segment.first, segment.last, durable, processed,
                     complete ? "complete" : "partial", std::move(published), unknown_from_ms);
+        sealed = std::min(verified(), segment.last);
         waiting.pop_front();
     }
 }
@@ -324,8 +386,10 @@ void Recorder::finish() {
 }
 
 void read_recording(const fs::path& dir, const Visitor& visit) {
-    auto header = parse_header(load_status(dir / "1.json"));
+    auto header = initial_header(dir);
     for (Number first = 1; ; ) {
+        auto link = file_for(dir, first, ".resume");
+        if (fs::exists(link)) restore_start(dir, header, first, load_status(link));
         auto path = file_for(dir, first, ".json");
         if (!fs::exists(path)) break;
         auto info = load_status(path);
@@ -333,13 +397,13 @@ void read_recording(const fs::path& dir, const Visitor& visit) {
         auto last = info.at("last").as_int64();
         check_status(info, header, first);
         if (verified >= first) scan(dir, header, first, verified, visit, verified == last);
-        if (verified < last) break;
-        first = last + 1;
+        if (verified < last && !fs::exists(file_for(dir, verified + 1, ".resume"))) break;
+        first = verified + 1;
     }
 }
 
 json::object seek_recording(const fs::path& dir, Number target_ms) {
-    auto header = parse_header(load_status(dir / "1.json"));
+    auto header = initial_header(dir);
     struct Range { Number first, last; };
     std::vector<Range> ranges;
     std::vector<std::pair<Number, Number>> candidates;
@@ -348,7 +412,24 @@ json::object seek_recording(const fs::path& dir, Number target_ms) {
     json::object view{{"symbol", header.instrument.symbol}, {"batch", header.batch},
                       {"source", header.source}, {"valid", false}, {"checkpoint", 0},
                       {"record", 0}, {"bids", json::array{}}, {"asks", json::array{}}};
-    for (Number first = 1; fs::exists(file_for(dir, first, ".json")); ) {
+    for (Number first = 1; ; ) {
+        auto path = file_for(dir, first, ".resume");
+        if (fs::exists(path)) {
+            auto link = load_status(path);
+            auto next = link.at("next").as_int64();
+            if (target_ms < link.at("since_ms").as_int64() || reached) break;
+            if (target_ms < link.at("until_ms").as_int64()) {
+                view["reason"] = "recording_gap";
+                view["unknown"] = json::array{first, next - 1};
+                view["last_verified"] = first - 1;
+                view["next_valid_record"] = next;
+                return view;
+            }
+            restore_start(dir, header, first, link);
+            candidates.clear();
+            ranges.clear();
+        }
+        if (!fs::exists(file_for(dir, first, ".json"))) break;
         auto info = load_status(file_for(dir, first, ".json"));
         check_status(info, header, first);
         auto verified = info.at("verified").as_int64(), last = info.at("last").as_int64();
@@ -382,6 +463,10 @@ json::object seek_recording(const fs::path& dir, Number target_ms) {
             }
         }
         if (verified < last) {
+            if (fs::exists(file_for(dir, verified + 1, ".resume"))) {
+                first = verified + 1;
+                continue;
+            }
             auto cutoff = info.if_contains("unknown_from_ms");
             if (!reached && (!cutoff || target_ms >= cutoff->as_int64())) {
                 view["reason"] = "unknown_tail";
@@ -436,7 +521,7 @@ json::object seek_recording(const fs::path& dir, Number target_ms) {
             }
         }, false, nullptr, checkpoint);
     }
-    view["checkpoint"] = checkpoint;
+    view["checkpoint"] = checkpoint ? checkpoint : header.gap_last;
     if (book.valid) {
         view["known_bids"] = known_levels(book.bids);
         view["known_asks"] = known_levels(book.asks);
@@ -452,11 +537,16 @@ json::object seek_recording(const fs::path& dir, Number target_ms) {
 }
 
 void rebuild_index(const fs::path& dir) {
-    auto header = parse_header(load_status(dir / "1.json"));
-    for (Number first = 1; fs::exists(file_for(dir, first, ".json")); ) {
+    auto header = initial_header(dir);
+    for (Number first = 1; ; ) {
+        auto link = file_for(dir, first, ".resume");
+        if (fs::exists(link)) restore_start(dir, header, first, load_status(link));
+        if (!fs::exists(file_for(dir, first, ".json"))) break;
         auto info = load_status(file_for(dir, first, ".json"));
         check_status(info, header, first);
         auto last = info.at("last").as_int64();
+        auto verified = info.at("verified").as_int64();
+        auto next = fs::exists(file_for(dir, verified + 1, ".resume")) ? verified + 1 : last + 1;
         std::string rebuilt;
         scan(dir, header, first, last, {}, true, &rebuilt);
         auto path = file_for(dir, first, ".idx");
@@ -465,7 +555,7 @@ void rebuild_index(const fs::path& dir) {
             std::ifstream input(path, std::ios::binary);
             std::string previous(rebuilt.size(), '\0');
             if (input.read(previous.data(), previous.size()) && previous == rebuilt && input.peek() == EOF) {
-                first = last + 1;
+                first = next;
                 continue;
             }
             // 只替换派生索引，保留原文件以便诊断。
@@ -474,7 +564,7 @@ void rebuild_index(const fs::path& dir) {
             fs::create_hard_link(path, backup);
         }
         atomic_write(path, rebuilt);
-        first = last + 1;
+        first = next;
     }
 }
 
@@ -482,7 +572,7 @@ json::object inspect_recording(const fs::path& dir) {
     Book book;
     Header header;
     Number verified = 0, last = 0, last_valid = 0;
-    json::object report{{"status", "complete"}};
+    json::object report{{"status", "complete"}, {"recording_gaps", json::array{}}};
     auto observe = [&](const Header& meta, const Message& msg) {
         process(book, meta.instrument, msg);
         verified = msg.record;
@@ -491,6 +581,14 @@ json::object inspect_recording(const fs::path& dir) {
     bool open_end = false;
     try {
         for (Number first = 1; ; ) {
+            auto link = file_for(dir, first, ".resume");
+            if (fs::exists(link)) {
+                auto info = load_status(link);
+                if (first == 1) header = parse_header(info);
+                restore_start(dir, header, first, info);
+                book = *header.anchor;
+                report.at("recording_gaps").as_array().emplace_back(json::array{header.gap_first, header.gap_last});
+            }
             auto path = file_for(dir, first, ".json");
             bool sealed = fs::exists(path);
             if (!sealed) {
@@ -507,6 +605,10 @@ json::object inspect_recording(const fs::path& dir) {
             if (limit >= first)
                 scan(dir, header, first, limit, observe, sealed && limit == last);
             if (!sealed || limit < last) {
+                if (sealed && fs::exists(file_for(dir, limit + 1, ".resume"))) {
+                    first = limit + 1;
+                    continue;
+                }
                 report["status"] = sealed ? "partial" : "unsealed";
                 break;
             }
@@ -529,7 +631,13 @@ json::object inspect_recording(const fs::path& dir) {
 }
 
 json::object recorded_view(Book& book, const Header& header, const Message& msg) {
+    bool resumed = header.anchor && msg.record == header.gap_last + 1;
+    if (resumed) book = *header.anchor;
     auto view = process(book, header.instrument, msg);
+    if (resumed) {
+        view["recording_gap_first"] = header.gap_first;
+        view["recording_gap_last"] = header.gap_last;
+    }
     view["raw"] = msg.raw;
     view["batch"] = header.batch;
     view["source"] = header.source;
