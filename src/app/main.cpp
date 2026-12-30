@@ -1,6 +1,7 @@
 #include "recording/recording.hpp"
 #include "feed/decoder.hpp"
 #include "replay/csv.hpp"
+#include "replay/play.hpp"
 #include <iostream>
 
 int main(int argc, char** argv) {
@@ -11,6 +12,7 @@ int main(int argc, char** argv) {
             std::cout << boost::json::serialize(seek_recording(argv[2], units(argv[3], "1"))) << '\n';
             return 0;
         }
+        if (argc > 1 && std::string_view(argv[1]) == "play") return play_command(argc, argv);
         if (argc == 3 && std::string_view(argv[1]) == "reindex") {
             rebuild_index(argv[2]);
             return 0;
