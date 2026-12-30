@@ -112,17 +112,37 @@ static const char* coverage(const std::vector<Level>& levels) {
 
 json::object process(Book& book, const Instrument& instrument, const Message& message) {
     Batch batch;
+    std::string disposition;
     try {
-        batch = decode(instrument, message);
-        book.apply(std::move(batch));
+        if (!book.accept(message.connection, message.round)) {
+            disposition = "stale";
+        } else if (message.type == "disconnect") {
+            book.invalidate(message.raw.empty() ? "disconnect" : message.raw);
+            disposition = message.type;
+        } else if (message.type == "connect" || message.type == "control") {
+            disposition = message.type;
+        } else {
+            batch = decode(instrument, message);
+            disposition = book.apply(std::move(batch), message.record, message.receive_ms);
+        }
     } catch (const std::exception& error) {
         book.invalidate(error.what());
+        disposition = "invalid";
     }
+    json::array gaps;
+    for (const auto& gap : book.gaps)
+        gaps.emplace_back(json::object{{"first", gap.first}, {"last", gap.last}, {"record", gap.record},
+                                       {"receive_ms", gap.receive_ms}, {"last_trusted_record", gap.last_trusted_record},
+                                       {"L", gap.previous_last}, {"recovered_record", gap.recovered_record}});
     auto bids = book.top_bids();
     auto asks = book.top_asks();
     return {{"symbol", instrument.symbol}, {"tick", instrument.tick}, {"step", instrument.step},
             {"record", message.record}, {"receive_ms", message.receive_ms},
             {"connection", message.connection}, {"round", message.round}, {"type", message.type},
+            {"active_connection", book.connection}, {"sync_round", book.sync_round},
+            {"conflict_record", book.conflict_record},
+            {"gap_count", book.gap_count}, {"gaps", std::move(gaps)},
+            {"last_trusted_record", book.last_trusted_record}, {"disposition", disposition},
             {"U", batch.first}, {"u", batch.last}, {"event_ms", batch.event_ms},
             {"L", book.last}, {"version", book.version}, {"valid", book.valid}, {"reason", book.reason},
             {"bids", prices(bids)}, {"asks", prices(asks)},
