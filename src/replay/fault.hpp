@@ -1,0 +1,22 @@
+#pragma once
+
+#include "feed/decoder.hpp"
+#include <filesystem>
+#include <functional>
+#include <limits>
+
+namespace tick {
+
+struct FaultPlan {
+    std::filesystem::path dir;
+    std::string symbol, action;
+    Number seed = 0, delay_ms = 0;
+    Number record = 0, from = 0, to = std::numeric_limits<Number>::max();
+};
+
+using FaultVisitor = std::function<void(const boost::json::object&)>;
+FaultPlan fault_plan(int argc, char** argv);
+void run_fault(const FaultPlan& plan, const FaultVisitor& emit);
+int fault_command(int argc, char** argv);
+
+} // namespace tick
