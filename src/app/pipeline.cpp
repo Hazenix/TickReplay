@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <thread>
+#include <utility>
 #include <poll.h>
 #include <unistd.h>
 
@@ -45,6 +46,8 @@ void Lane::interrupt(std::string cause, Number record, Number receive_ms) {
 
 void Lane::revoke(const Message& message, std::string cause) {
     std::lock_guard lock(publication);
+    if (cause == "market_queue_full" && !first_drop)
+        first_drop.emplace(message.record, message.mono_ms);
     revoked = message.record;
     revoked_round = std::max(revoked_round, std::pair{message.connection, message.round});
     reason = std::move(cause);
@@ -138,6 +141,7 @@ json::object Lane::view(bool dashboard) {
     if (!saved) {
         out["feature_ready"] = false;
         out["last_recovery"] = nullptr;
+        out["last_sync_ms"] = nullptr;
     }
     return out;
 }
@@ -195,10 +199,25 @@ bool Lane::process_batch(bool draining) {
         if (refresh || initial || book.valid != was_valid || previous_round != book.sync_round)
             sync(book.connection, book.sync_round, book.valid, initial ? DepthRequest::initial :
                  refresh ? DepthRequest::refresh : DepthRequest::none);
-        if (message->type == "disconnect" && invalid < 0) invalid = message->mono_ms;
+        bool lost = message->type == "disconnect" || (was_valid && !book.valid);
+        if (lost || initial) {
+            auto time = lost ? message->mono_ms : -1;
+            // 过载时第一条被丢弃的消息不会被消费，异常起点应取撤销时刻。
+            {
+                std::lock_guard lock(publication);
+                if (first_drop && first_drop->first < message->record) {
+                    time = first_drop->second;
+                    first_drop.reset();
+                }
+            }
+            if (time >= 0 && invalid < 0) invalid = attempt = subscribed = snapshot = time;
+        }
         if (message->type == "connect") {
             subscribed = message->mono_ms;
-            attempt = std::min(attempted.load(), subscribed);
+            attempt = std::clamp(attempted.load(), invalid, subscribed);
+        } else if (initial && invalid >= 0 && subscribed == invalid) {
+            // 同连接失效无需重订阅，等到下一批可缓存增量再开始取快照。
+            attempt = subscribed = message->mono_ms;
         }
         if (message->type == "snapshot" && current.at("disposition") != "stale")
             snapshot = message->mono_ms;
@@ -209,6 +228,10 @@ bool Lane::process_batch(bool draining) {
             last_recovery = current.at("recovery");
             invalid = -1;
         }
+        if (!was_valid && book.valid)
+            last_sync_ms = current.contains("recovery") ? last_recovery.at("total_ms") :
+                json::value(message->mono_ms - subscribed);
+        current["last_sync_ms"] = last_sync_ms;
         current["last_recovery"] = last_recovery;
         if (book.valid != was_valid) {
             json::object detail{{"L", book.last}, {"gap_count", book.gap_count}, {"reason", book.reason}};

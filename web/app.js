@@ -16,7 +16,9 @@ function observe(v, time) {
   }
   const prior=h.last
   const log = (at,label) => h.log.unshift([at,label])
-  const breakLine = !v.valid || v.time_reversed || v.recording_gap_first && v.record!==prior?.record || (prior && (prior.sync_round!==v.sync_round ||
+  // 实时帧持续携带最近一次录制缺口，只有历史跨断档时才要断开走势。
+  const discontinuity = v.record!==prior?.record && (v.time_reversed || mode!=='live' && v.recording_gap_first)
+  const breakLine = !v.valid || discontinuity || (prior && (prior.sync_round!==v.sync_round ||
     prior.active_connection!==v.active_connection || prior.gap_count!==v.gap_count))
   if ((breakLine || v.sample_ms!=null && v.record!==prior?.record) && h.samples.at(-1)) h.samples.push(null)
   if (prior?.gap_count !== v.gap_count && v.gaps?.length) {
@@ -144,7 +146,8 @@ function showLive(frame) {
     status(v.connected??(v.type!=='disconnect'&&v.record),'在线','等待')+'</td><td>'+status(v.valid,'已同步','失效')+
     '</td><td>'+status(v.recording==='recording','正常',v.recording==='disabled'?'关闭':'中断')+'</td><td>'+status(v.feature_ready,'就绪',v.warming?'预热':'缺失')+
     '</td><td>'+number(v.rate,1)+'</td><td>'+number(v.processing_p50_us)+' / '+number(v.processing_p99_us)+
-    '</td><td>'+number(v.market_queue)+' / '+number(v.disk_queue)+'</td><td>'+
+    '</td><td>'+number(v.queue_us)+'</td><td>'+number(v.market_queue)+' / '+number(v.disk_queue)+
+    '</td><td>'+number(v.last_sync_ms)+'</td><td>'+
     (v.persist_lag_ms==null?number(v.lag_records)+' 条':number(v.persist_lag_ms)+' ms')+'</td><td>'+number(v.reconnects)+'</td></tr>').join('')
   if (!$('symbols').childElementCount || $('symbols').childElementCount!==frame.symbols.length)
     $('symbols').innerHTML=frame.symbols.map(v=>'<button>'+html(v.symbol)+'</button>').join('')

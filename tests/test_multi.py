@@ -83,7 +83,14 @@ def collect(handler, *options):
 
 views, errors = collect(Multi, '--mock-disk-ms', '6')
 btc = views['BTCUSDT']
-assert any(v['reason'] == 'gap' and not v['valid'] for v in btc)
+lost = next(v for v in btc if v['reason'] == 'gap' and not v['valid'])
+ready = next(v for v in btc if v['valid'] and v['sync_round'] == 2)
+recovery = ready['recovery']
+assert btc[-1]['last_recovery'] == recovery and btc[-1]['last_sync_ms'] == recovery['total_ms']
+assert recovery['invalid_ms'] == lost['mono_ms'] and recovery['subscribe_ms'] == 0
+assert recovery['total_ms'] == ready['mono_ms'] - lost['mono_ms'] > 0
+stages = [recovery[k] for k in ('wait_ms', 'subscribe_ms', 'snapshot_ms', 'catch_up_ms')]
+assert min(stages) >= 0 and sum(stages) == recovery['total_ms']
 assert any(v['valid'] and v['sync_round'] == 2 and v['L'] == 122 for v in btc)
 
 
