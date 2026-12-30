@@ -87,3 +87,20 @@ build/tickreplay fault "$run/btc" BTCUSDT delay 4 --delay-ms 2 --seed 42
 ### 四项特征
 
 中间价以 `mid_twice` 保存两倍 tick 数，可表示半个 tick。价差以 tick 为单位。五档不平衡度要求两侧各有五档可信深度。60 秒均值以增量事件时间为准，用前一价差乘持续时长，截取窗口边界。预热、断线、交叉和缺侧都可能让结果为空，具体原因在 `feature_reasons`。事件时间倒退重新预热，盘口顺序仍由 ID 决定。录制、定位和回放复用相同计算。
+
+## 在本机演示三标的采集
+
+```sh
+python3 examples/demo.py build/tickreplay "$run/capture" --all --duration-ms 12000
+```
+
+示例通过本机回环 TLS 模拟公开行情，使用临时证书。三个标的每 100 ms 产生一批输入，事件时间每批推进一秒，以便在短时间内观察 60 秒窗口完成预热。不要将这些数值解释成实际行情或持续运行时长。去掉 `--all` 只采集 BTCUSDT。每次运行创建 `采集目录/批次/标的`，可将单个标的目录传给 `replay`。
+
+## 导出研究数据
+
+```sh
+build/tickreplay export "$run/normal.csv" replay "$run/btc" BTCUSDT
+build/tickreplay export "$run/experiment.csv" fault "$run/btc" BTCUSDT duplicate 4
+```
+
+输出须为录制目录之外的新文件。普通回放和故障实验均可追加 `--from MS --to MS`。故障结果用 `path` 区分原始对照和模拟投递，用 `source_record` 追溯原记录号。未实际投递的批次不会出现在模拟路径。程序默认只允许导出合成及模拟源，真实数据须先核实导出许可。
