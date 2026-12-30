@@ -2,13 +2,18 @@
 #include "recording/recording.hpp"
 #include "feed/decoder.hpp"
 #include "replay/csv.hpp"
+#include "replay/play.hpp"
 #include <iostream>
 
 int main(int argc, char** argv) {
     using namespace tick;
     Number record = 0;
     try {
+<<<<<<< HEAD
         if (argc > 1 && std::string_view(argv[1]) == "live") return live_command(argc, argv);
+=======
+        if (argc > 1 && std::string_view(argv[1]) == "play") return play_command(argc, argv);
+>>>>>>> integration/tickreplay-v1
         if (argc == 3 && std::string_view(argv[1]) == "reindex") {
             rebuild_index(argv[2]);
             return 0;
