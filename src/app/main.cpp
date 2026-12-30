@@ -7,6 +7,10 @@ int main(int argc, char** argv) {
     using namespace tick;
     Number record = 0;
     try {
+        if (argc == 4 && std::string_view(argv[1]) == "seek") {
+            std::cout << boost::json::serialize(seek_recording(argv[2], units(argv[3], "1"))) << '\n';
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "reindex") {
             rebuild_index(argv[2]);
             return 0;

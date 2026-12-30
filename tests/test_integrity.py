@@ -9,7 +9,7 @@ def verify(view, **expected):
     for key, value in expected.items():
         if view.get(key) != value:
             raise AssertionError(f"{view['symbol']} batch={view['batch']} record={view['record']} "
-                                 f"U={view['U']} u={view['u']} field={key} "
+                                 f"U={view.get('U')} u={view.get('u')} field={key} "
                                  f"expected={value!r} actual={view.get(key)!r}")
 
 

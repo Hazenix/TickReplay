@@ -1,3 +1,4 @@
+#include "recording/checkpoint.hpp"
 #include "recording/recording.hpp"
 #include <boost/crc.hpp>
 #include <boost/endian/conversion.hpp>
@@ -130,15 +131,37 @@ fs::path file_for(const fs::path& dir, Number first, const char* suffix) {
     return dir / (std::to_string(first) + suffix);
 }
 
+constexpr size_t entry_bytes = 3 * sizeof(Number);
+
+std::string read_index(const fs::path& dir, Number first, Number verified) {
+    if (first > verified) return {};
+    auto path = file_for(dir, first, ".idx");
+    auto count = size_t(verified - first + 1);
+    require(count <= fs::file_size(path) / entry_bytes && count <= 4'000'000, "bad index size");
+    std::ifstream index(path, std::ios::binary);
+    std::string contents(count * entry_bytes, '\0');
+    require(bool(index.read(contents.data(), contents.size())), "truncated index");
+    return contents;
+}
+
 void scan(const fs::path& dir, const Header& header, Number first, Number last,
-          const Visitor& visit, bool complete = true, std::string* rebuilt = nullptr) {
+          const Visitor& visit, bool complete = true, std::string* rebuilt = nullptr, Number begin = 0) {
     auto path = file_for(dir, first, ".bin");
     auto end = fs::file_size(path);
     std::ifstream in(path, std::ios::binary), index(file_for(dir, first, ".idx"), std::ios::binary);
     char magic[4];
     require(in.read(magic, 4) && std::string_view(magic, 4) == "TR01", "unsupported recording version");
     require(json::parse(read_frame(in, end)) == metadata(header), "segment header mismatch");
-    for (Number n = first; n <= last; ++n) {
+    if (begin > first) {
+        auto position = (begin - first) * entry_bytes;
+        index.seekg(position + 2 * sizeof(Number));
+        char bytes[sizeof(Number)];
+        require(bool(index.read(bytes, sizeof(bytes))), "missing index offset");
+        std::string_view offset(bytes, sizeof(bytes));
+        in.seekg(take<Number>(offset));
+        index.seekg(position);
+    }
+    for (Number n = std::max(first, begin); n <= last; ++n) {
         auto offset = in.tellg();
         Message msg;
         try {
@@ -161,7 +184,8 @@ void scan(const fs::path& dir, const Header& header, Number first, Number last,
 }
 
 void save_status(const fs::path& dir, const Header& header, Number first, Number last,
-                 Number durable, Number processed, std::string_view status) {
+                 Number durable, Number processed, std::string_view status, json::array checkpoints = {},
+                 Number unknown_from_ms = -1) {
     auto info = metadata(header);
     info["first"] = first;
     info["last"] = last;
@@ -171,8 +195,13 @@ void save_status(const fs::path& dir, const Header& header, Number first, Number
     info["verified"] = verified;
     info["status"] = status;
     if (verified < last) info["unknown"] = json::array{std::max(first, verified + 1), last};
-    info["crc32c"] = crc(json::serialize(info));
+    if (unknown_from_ms >= 0) info["unknown_from_ms"] = unknown_from_ms;
     auto sealed = status == "complete" || status == "partial";
+    if (sealed) {
+        info["checkpoints"] = std::move(checkpoints);
+        info["index_crc32c"] = crc(read_index(dir, first, verified));
+    }
+    info["crc32c"] = crc(json::serialize(info));
     atomic_write(file_for(dir, first, sealed ? ".json" : ".progress"), json::serialize(info));
 }
 
@@ -228,8 +257,11 @@ void Recorder::append(const Message& msg, bool acknowledge_write) {
 }
 
 // 两个来源各自有序。任一通道缺号后冻结，不能以最后收到的编号冒充连续进度。
-void Recorder::confirm(Number record) {
-    if (record == processed + 1) processed = record;
+void Recorder::confirm(Number record, std::string checkpoint) {
+    if (record != processed + 1) return;
+    processed = record;
+    if (!checkpoint.empty() && checkpoint.size() <= max_frame)
+        checkpoints.emplace(record, std::move(checkpoint));
 }
 
 void Recorder::flush(Number mono_ms) {
@@ -256,9 +288,21 @@ void Recorder::publish(Number mono_ms, bool done) {
         auto segment = waiting.front();
         bool complete = verified() >= segment.last;
         if (!complete && !done && mono_ms - segment.time_ms < limits.wait_ms) break;
-        scan(dir, header, segment.first, segment.last, {});
+        Number unknown_from_ms = -1;
+        scan(dir, header, segment.first, segment.last, [&](const Header&, const Message& msg) {
+            if (msg.record > verified() && unknown_from_ms < 0) unknown_from_ms = msg.receive_ms;
+        });
+        json::array published;
+        while (!checkpoints.empty() && checkpoints.begin()->first <= segment.last) {
+            const auto& [record, bytes] = *checkpoints.begin();
+            if (record >= segment.first && record <= verified()) {
+                atomic_write(file_for(dir, record, ".cp"), bytes);
+                published.emplace_back(json::array{record, crc(bytes)});
+            }
+            checkpoints.erase(checkpoints.begin());
+        }
         save_status(dir, header, segment.first, segment.last, durable, processed,
-                    complete ? "complete" : "partial");
+                    complete ? "complete" : "partial", std::move(published), unknown_from_ms);
         waiting.pop_front();
     }
 }
@@ -292,6 +336,119 @@ void read_recording(const fs::path& dir, const Visitor& visit) {
         if (verified < last) break;
         first = last + 1;
     }
+}
+
+json::object seek_recording(const fs::path& dir, Number target_ms) {
+    auto header = parse_header(load_status(dir / "1.json"));
+    struct Range { Number first, last; };
+    std::vector<Range> ranges;
+    std::vector<std::pair<Number, Number>> candidates;
+    Number next_valid = 0;
+    bool reached = false;
+    json::object view{{"symbol", header.instrument.symbol}, {"batch", header.batch},
+                      {"source", header.source}, {"valid", false}, {"checkpoint", 0},
+                      {"record", 0}, {"bids", json::array{}}, {"asks", json::array{}}};
+    for (Number first = 1; fs::exists(file_for(dir, first, ".json")); ) {
+        auto info = load_status(file_for(dir, first, ".json"));
+        check_status(info, header, first);
+        auto verified = info.at("verified").as_int64(), last = info.at("last").as_int64();
+        if (!reached) {
+            auto contents = read_index(dir, first, verified);
+            if (auto checksum = info.if_contains("index_crc32c"))
+                require(*checksum == crc(contents), "index CRC32C mismatch");
+            std::string_view entries(contents);
+            auto end = first - 1;
+            while (!entries.empty()) {
+                auto receive = take<Number>(entries);
+                auto record = take<Number>(entries);
+                take<Number>(entries);
+                require(record == end + 1, "bad index record");
+                if (receive > target_ms) {
+                    reached = true;
+                    break;
+                }
+                end = record;
+            }
+            if (end >= first) ranges.push_back({first, end});
+        }
+        if (auto list = info.if_contains("checkpoints")) {
+            for (const auto& entry : list->as_array()) {
+                const auto& pair = entry.as_array();
+                auto record = pair.at(0).as_int64();
+                require(record >= first && record <= verified, "checkpoint outside verified range");
+                if (!ranges.empty() && record <= ranges.back().last)
+                    candidates.emplace_back(record, pair.at(1).as_int64());
+                else if (!next_valid) next_valid = record;
+            }
+        }
+        if (verified < last) {
+            auto cutoff = info.if_contains("unknown_from_ms");
+            if (!reached && (!cutoff || target_ms >= cutoff->as_int64())) {
+                view["reason"] = "unknown_tail";
+                view["unknown"] = info.at("unknown");
+                view["last_verified"] = verified;
+                return view;
+            }
+            break;
+        }
+        if (reached && next_valid) break;
+        first = last + 1;
+    }
+    if (ranges.empty()) {
+        view["reason"] = "before_start";
+        return view;
+    }
+    Book book;
+    Number checkpoint = 0;
+    for (auto candidate = candidates.rbegin(); candidate != candidates.rend(); ++candidate) {
+        try {
+            auto [record, checksum] = *candidate;
+            auto path = file_for(dir, record, ".cp");
+            if (!fs::is_regular_file(path) || fs::file_size(path) > max_frame) continue;
+            std::ifstream in(path, std::ios::binary);
+            std::string bytes(fs::file_size(path), '\0');
+            if (!in.read(bytes.data(), bytes.size()) || crc(bytes) != checksum) continue;
+            auto state = json::parse(bytes).as_object();
+            const auto& saved = state.at("view").as_object();
+            if (saved.at("record") != record || saved.at("receive_ms").as_int64() > target_ms ||
+                saved.at("symbol").as_string() != header.instrument.symbol || saved.at("tick").as_string() != header.instrument.tick ||
+                saved.at("step").as_string() != header.instrument.step) continue;
+            book = CheckpointTimer::restore(state);
+            view = saved;
+            checkpoint = record;
+            break;
+        } catch (const std::exception&) {
+            // 缓存损坏或版本不兼容时回退到更早的起点，原始录制错误仍会向上报告。
+        }
+    }
+    for (auto [first, last] : ranges) {
+        if (last < checkpoint) continue;
+        scan(dir, header, first, last, [&](const Header& meta, const Message& msg) {
+            require(msg.receive_ms <= target_ms, "future record in time index");
+            if (msg.record == checkpoint) {
+                require(view.at("receive_ms") == msg.receive_ms, "checkpoint time mismatch");
+                view["batch"] = meta.batch;
+                view["source"] = meta.source;
+                view["raw"] = msg.raw;
+                view["mono_ms"] = msg.mono_ms;
+            } else {
+                view = recorded_view(book, meta, msg);
+            }
+        }, false, nullptr, checkpoint);
+    }
+    view["checkpoint"] = checkpoint;
+    if (book.valid) {
+        view["known_bids"] = known_levels(book.bids);
+        view["known_asks"] = known_levels(book.asks);
+        view["bid_floor"] = book.bid_floor;
+        view["ask_ceiling"] = book.ask_ceiling;
+    } else {
+        if (!book.version) view["reason"] = "missing_context";
+        if (!book.gaps.empty() && !book.gaps.back().recovered_record)
+            view["gap_interval"] = json::array{book.gaps.back().first, book.gaps.back().last};
+        view["next_valid_record"] = next_valid;
+    }
+    return view;
 }
 
 void rebuild_index(const fs::path& dir) {
