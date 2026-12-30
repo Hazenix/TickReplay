@@ -19,6 +19,7 @@ struct Message {
 
 Number units(std::string_view text, std::string_view increment);
 Message parse_line(std::string_view line, Number record);
+boost::json::object book_view(const Book&, const Instrument&, const Message&, const Batch&, std::string_view disposition);
 boost::json::object process(Book& book, const Instrument& instrument, const Message& message);
 
 } // namespace tick

@@ -129,6 +129,11 @@ json::object process(Book& book, const Instrument& instrument, const Message& me
         book.invalidate(error.what());
         disposition = "invalid";
     }
+    return book_view(book, instrument, message, batch, disposition);
+}
+
+json::object book_view(const Book& book, const Instrument& instrument, const Message& message,
+                       const Batch& batch, std::string_view disposition) {
     json::array gaps;
     for (const auto& gap : book.gaps)
         gaps.emplace_back(json::object{{"first", gap.first}, {"last", gap.last}, {"record", gap.record},
