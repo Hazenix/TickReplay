@@ -70,7 +70,7 @@ std::vector<std::string> columns() {
         "record", "receive_ms", "event_ms", "connection", "round", "type",
         "U", "u", "L", "active_connection", "sync_round", "version", "last_trusted_record",
         "valid", "reason", "disposition", "gap_count", "gap_first", "gap_last", "gap_open",
-        "bid_coverage", "ask_coverage", "feature_version", "feature_event_ms", "feature_ready",
+        "recording_gap_first", "recording_gap_last", "bid_coverage", "ask_coverage", "feature_version", "feature_event_ms", "feature_ready",
         "warming", "time_reversed", "feature_reasons", "mid_price", "mid_twice", "spread",
         "imbalance5", "avg_spread_60s"
     };

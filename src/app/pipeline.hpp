@@ -12,6 +12,8 @@ namespace tick {
 struct LaneLimits {
     size_t market_capacity = 4096, disk_capacity = 4096;
     Number market_delay_ms = 0, disk_delay_ms = 0;
+    Number stop_at = 0, resume_at = 0;
+    std::string failure;
 };
 
 struct Lane {
@@ -39,7 +41,7 @@ struct Lane {
     Book book;
     CheckpointTimer checkpoints;
     Number last_valid_ms = 0, invalid = -1, subscribed = 0, snapshot = 0, attempt = 0;
-    Number next_market = 0;
+    Number next_market = 0, resumed_event_ms = -1;
     bool waiting = false;
     std::deque<Number> processing_times;
 
@@ -47,6 +49,13 @@ struct Lane {
     std::optional<Recorder> recorder;
     Number next_disk = 0;
     bool failed = false;
+    Number next_probe = 0;
+    SharedMessage pending_raw, pending_result;
+    std::atomic<Number> interrupted_at{0}, disk_free_bytes{0};
+    std::atomic<bool> need_anchor{false};
+    Number first_lost = 0, last_lost = 0, lost_since_ms = 0;
+    bool space_available(Number record);
+    void resume(const Message&, const Message&);
 
     std::mutex publication;
     std::shared_ptr<const boost::json::object> latest;
@@ -54,7 +63,7 @@ struct Lane {
     std::pair<Number, Number> revoked_round{};
     std::string reason, disk_error;
     void revoke(const Message&, std::string cause);
-    void interrupt(std::string cause);
+    void interrupt(std::string cause, Number record, Number receive_ms);
 };
 
 void run_workers(const std::vector<Lane*>& lanes, const std::function<void()>& receive);
