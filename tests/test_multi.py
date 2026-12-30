@@ -51,6 +51,18 @@ def collect(handler, *options):
             current = [v for v in views if v['symbol'] == symbol]
             by_symbol[symbol] = current
             if symbol == 'BTCUSDT' and '--mock-market-limit' in options:
+                from test_record import run
+                from test_seek import seek
+                path = folder / symbol
+                stored = run("replay", path)
+                resumed = next(v for v in stored if "recording_gap_first" in v)
+                first, last = resumed["recording_gap_first"], resumed["recording_gap_last"]
+                assert resumed["recording_gap_reason"] == "market_queue_full"
+                assert first <= last and resumed["record"] == last + 1
+                assert not any(first <= v["record"] <= last for v in stored)
+                gap = seek(path, resumed["receive_ms"] - 1)
+                assert gap["reason"] == "recording_gap" and not gap["valid"] and gap["unknown"] == [first,last]
+                assert gap["recording_gap_reason"] == "market_queue_full"
                 continue
             replay = subprocess.check_output([exe, 'replay', folder / symbol], text=True)
             stored = list(map(json.loads, replay.splitlines()))
@@ -71,7 +83,14 @@ def collect(handler, *options):
 
 views, errors = collect(Multi, '--mock-disk-ms', '6')
 btc = views['BTCUSDT']
-assert any(v['reason'] == 'gap' and not v['valid'] for v in btc)
+lost = next(v for v in btc if v['reason'] == 'gap' and not v['valid'])
+ready = next(v for v in btc if v['valid'] and v['sync_round'] == 2)
+recovery = ready['recovery']
+assert btc[-1]['last_recovery'] == recovery and btc[-1]['last_sync_ms'] == recovery['total_ms']
+assert recovery['invalid_ms'] == lost['mono_ms'] and recovery['subscribe_ms'] == 0
+assert recovery['total_ms'] == ready['mono_ms'] - lost['mono_ms'] > 0
+stages = [recovery[k] for k in ('wait_ms', 'subscribe_ms', 'snapshot_ms', 'catch_up_ms')]
+assert min(stages) >= 0 and sum(stages) == recovery['total_ms']
 assert any(v['valid'] and v['sync_round'] == 2 and v['L'] == 122 for v in btc)
 
 

@@ -82,6 +82,7 @@ if __name__ == "__main__":
                 assert len(view["bids"]) == len(view["asks"]) == 10
                 assert view["ask_cumulative"][1] == sum(row[1] for row in view["asks"][:2])
                 assert view["bid_cumulative"][-1] == sum(row[1] for row in view["bids"])
+                assert view["queue_us"] >= 0 and view["last_sync_ms"] >= 0 and "last_recovery" in view
                 assert view["warming"] and not view["feature_ready"] and view["recording"] == "recording"
             assert frame["rss_bytes"] > 0 and frame["free_bytes"] > 0
         assert request(port, "/api/live")["revision"] > previous
@@ -89,6 +90,7 @@ if __name__ == "__main__":
             assert page.status == 200 and "utf-8" in page.getheader("Content-Type")
             content = page.read().decode()
             assert "TickReplay" in content and "十档盘口" in content
+            assert "排队 (μs)" in content and "最近同步 (ms)" in content
 
     with TemporaryDirectory() as tmp, dashboard(Path(tmp), "--mock-outage", "disk_full", "7", "20") as port:
         first_outage = resumed = None

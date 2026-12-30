@@ -16,6 +16,7 @@ struct FaultPlan {
 };
 
 using FaultVisitor = std::function<void(const boost::json::object&)>;
+bool is_fault_action(std::string_view action);
 void require_one_symbol(std::string_view symbol);
 FaultPlan fault_plan(int argc, char** argv);
 void run_fault(const FaultPlan& plan, const FaultVisitor& emit);

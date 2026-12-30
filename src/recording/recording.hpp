@@ -14,6 +14,7 @@ struct Header {
     std::string batch, source;
     std::shared_ptr<const Book> anchor;
     Number gap_first = 0, gap_last = 0;
+    std::string gap_reason{};
 };
 
 struct SegmentLimits {
@@ -54,11 +55,12 @@ private:
 };
 
 using Visitor = std::function<void(const Header&, const Message&)>;
-boost::json::object seek_recording(const std::filesystem::path& dir, Number target_ms);
+boost::json::object seek_recording(const std::filesystem::path& dir, Number target_ms,
+                                   Book* restored = nullptr);
 void rebuild_index(const std::filesystem::path& dir);
 boost::json::object inspect_recording(const std::filesystem::path& dir, bool tail_only = false,
-                                      Number begin = 0, Number end = 0);
-void read_recording(const std::filesystem::path& dir, const Visitor&);
+                                      Number begin = 0, Number end = 0, boost::json::array* segments = nullptr);
+void read_recording(const std::filesystem::path& dir, const Visitor&, Number begin = 1);
 boost::json::object recorded_view(Book&, const Header&, const Message&);
 int record_command(int argc, char** argv);
 

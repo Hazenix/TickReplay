@@ -117,6 +117,7 @@ struct Experiment {
         if (now < plan.from) return;
         if (header.anchor && source.record == header.gap_last + 1) {
             for (auto* view : {&original, &observed}) {
+                (*view)["recording_gap_reason"] = header.gap_reason;
                 (*view)["recording_gap_first"] = header.gap_first;
                 (*view)["recording_gap_last"] = header.gap_last;
             }
@@ -212,6 +213,11 @@ struct Experiment {
 
 } // namespace
 
+bool is_fault_action(std::string_view action) {
+    return disconnects(action) || action == "drop" || action == "duplicate" ||
+           action == "reorder" || action == "delay";
+}
+
 void require_one_symbol(std::string_view symbol) {
     if (symbol.empty() || symbol.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != symbol.npos)
         throw std::invalid_argument("expected one instrument");
@@ -250,8 +256,7 @@ void run_fault(const FaultPlan& plan, const FaultVisitor& emit) {
     if (plan.action == "timeout" && (plan.recovery == "simulated" || !plan.timeout_ms))
         throw std::invalid_argument("timeout requires a positive duration and no simulated snapshot");
     if (plan.action == "rate-limit" && !plan.retry_ms) throw std::invalid_argument("expected positive retry duration");
-    if (!disconnects(plan.action) && plan.action != "drop" && plan.action != "duplicate" && plan.action != "delay"
-        && plan.action != "reorder") throw std::invalid_argument("unknown fault action");
+    if (!is_fault_action(plan.action)) throw std::invalid_argument("unknown fault action");
     require_one_symbol(plan.symbol);
     bool found = false, successor = false;
     Number end = 0, connection = 0, round = 0;

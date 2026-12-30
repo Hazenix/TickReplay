@@ -229,6 +229,15 @@ Header initial_header(const fs::path& dir) {
     return parse_header(load_status(dir / (fs::exists(dir / "1.resume") ? "1.resume" : "1.json")));
 }
 
+std::string gap_reason(const json::object& link) {
+    // 老清单沿用录制器的错误名。历史页面展示触发原因，不透传可能含路径的系统异常。
+    const auto& cause = link.at("reason").as_string();
+    if (cause == "unconfirmed_market") return "market_queue_full";
+    if (cause == "market_queue_full" || cause == "disk_queue_full" || cause == "result_queue_full" ||
+        cause == "disk_full" || cause == "low_space" || cause == "sync_failed") return std::string(cause);
+    return "storage_error";
+}
+
 void restore_start(const fs::path& dir, Header& header, Number& first, const json::object& link) {
     auto next = link.at("next").as_int64();
     require(metadata(parse_header(link)) == metadata(header) && link.at("first") == first &&
@@ -248,6 +257,7 @@ void restore_start(const fs::path& dir, Header& header, Number& first, const jso
             view.at("tick").as_string() == header.instrument.tick &&
             view.at("step").as_string() == header.instrument.step, "resume checkpoint identity mismatch");
     header.anchor = std::make_shared<const Book>(CheckpointTimer::restore(state));
+    header.gap_reason = gap_reason(link);
     header.gap_first = first;
     header.gap_last = next - 1;
     first = next;
@@ -385,7 +395,7 @@ void Recorder::finish() {
     publish(synced, true);
 }
 
-void read_recording(const fs::path& dir, const Visitor& visit) {
+void read_recording(const fs::path& dir, const Visitor& visit, Number begin) {
     auto header = initial_header(dir);
     for (Number first = 1; ; ) {
         auto link = file_for(dir, first, ".resume");
@@ -396,13 +406,15 @@ void read_recording(const fs::path& dir, const Visitor& visit) {
         auto verified = info.at("verified").as_int64();
         auto last = info.at("last").as_int64();
         check_status(info, header, first);
-        if (verified >= first) scan(dir, header, first, verified, visit, verified == last);
+        if (verified >= std::max(first, begin))
+            scan(dir, header, first, verified, visit, verified == last, nullptr, begin);
         if (verified < last && !fs::exists(file_for(dir, verified + 1, ".resume"))) break;
         first = verified + 1;
     }
 }
 
-json::object seek_recording(const fs::path& dir, Number target_ms) {
+json::object seek_recording(const fs::path& dir, Number target_ms, Book* restored) {
+    if (restored) *restored = Book{};
     auto header = initial_header(dir);
     struct Range { Number first, last; };
     std::vector<Range> ranges;
@@ -420,6 +432,7 @@ json::object seek_recording(const fs::path& dir, Number target_ms) {
             if (target_ms < link.at("since_ms").as_int64() || reached) break;
             if (target_ms < link.at("until_ms").as_int64()) {
                 view["reason"] = "recording_gap";
+                view["recording_gap_reason"] = gap_reason(link);
                 view["unknown"] = json::array{first, next - 1};
                 view["last_verified"] = first - 1;
                 view["next_valid_record"] = next;
@@ -533,6 +546,7 @@ json::object seek_recording(const fs::path& dir, Number target_ms) {
             view["gap_interval"] = json::array{book.gaps.back().first, book.gaps.back().last};
         view["next_valid_record"] = next_valid;
     }
+    if (restored) *restored = std::move(book);
     return view;
 }
 
@@ -653,17 +667,26 @@ struct Measurement {
 };
 } // namespace
 
-json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin, Number end) {
+json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin, Number end,
+                               json::array* segments) {
     Measurement usage{begin, end};
     Book book;
     Header header;
     Number verified = 0, last = 0, last_valid = 0;
-    json::object report{{"status", "complete"}, {"recording_gaps", json::array{}}};
+    json::object report{{"status", "complete"}, {"recording_gaps", json::array{}},
+                        {"recording_gap_reasons", json::array{}}};
     auto observe = [&](const Header& meta, const Message& msg) {
         if (!tail_only) process(book, meta.instrument, msg);
         if (begin) usage.observe(msg);
         verified = msg.record;
         if (book.valid) last_valid = msg.record;
+    };
+    auto describe = [&](const json::object& info, bool sealed) {
+        auto first = info.at("first").as_int64(), limit = info.at("verified").as_int64();
+        json::object segment{{"first", first}, {"last", info.at("last")},
+            {"status", info.at("status")}, {"available_to", nullptr}};
+        if (sealed && limit >= first) segment["available_to"] = limit;
+        segments->emplace_back(std::move(segment));
     };
     bool open_end = false;
     try {
@@ -674,6 +697,7 @@ json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin
                 if (first == 1) header = parse_header(info);
                 restore_start(dir, header, first, info);
                 book = *header.anchor;
+                report.at("recording_gap_reasons").as_array().emplace_back(header.gap_reason);
                 report.at("recording_gaps").as_array().emplace_back(json::array{header.gap_first, header.gap_last});
             }
             auto path = file_for(dir, first, ".json");
@@ -689,6 +713,8 @@ json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin
             check_status(info, header, first);
             last = info.at("last").as_int64();
             auto limit = info.at("verified").as_int64();
+            // 录制中的进度只供诊断，封存之后才能将连续确认位置标为可回放。
+            if (segments) describe(info, sealed);
             // 启动只核查清单链和尾段原始帧，避免开机重放整天行情。
             if (tail_only && sealed && limit == last && fs::exists(file_for(dir, last + 1, ".bin"))) {
                 verified = last;
@@ -705,6 +731,16 @@ json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin
                     continue;
                 }
                 report["status"] = sealed ? "partial" : "unsealed";
+                // 等待某一段确认时，后续分段照常写入。只给目录展示其状态，不跨过缺口。
+                for (auto next = last + 1; segments; ) {
+                    auto pending = file_for(dir, next, ".json");
+                    if (!fs::exists(pending)) pending = file_for(dir, next, ".progress");
+                    if (!fs::exists(pending)) break;
+                    auto later = load_status(pending);
+                    check_status(later, header, next);
+                    describe(later, false);
+                    next = later.at("last").as_int64() + 1;
+                }
                 break;
             }
             first = last + 1;
@@ -733,6 +769,7 @@ json::object recorded_view(Book& book, const Header& header, const Message& msg)
     if (resumed) book = *header.anchor;
     auto view = process(book, header.instrument, msg);
     if (resumed) {
+        view["recording_gap_reason"] = header.gap_reason;
         view["recording_gap_first"] = header.gap_first;
         view["recording_gap_last"] = header.gap_last;
     }

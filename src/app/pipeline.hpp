@@ -51,9 +51,9 @@ struct Lane {
     CheckpointTimer checkpoints;
     Number last_valid_ms = 0, invalid = -1, subscribed = 0, snapshot = 0, attempt = 0;
     Number next_market = 0, resumed_event_ms = -1, next_depth_check = 0;
-    bool waiting = false;
+    std::pair<Number, Number> requested_snapshot{};
     std::deque<Number> processing_times;
-    boost::json::value last_recovery;
+    boost::json::value last_recovery, last_sync_ms;
 
     // 仅由写盘线程持有。
     std::optional<Recorder> recorder;
@@ -71,6 +71,7 @@ struct Lane {
     std::deque<Number> receive_times;
     std::shared_ptr<const boost::json::object> latest;
     Number revoked = 0;
+    std::optional<std::pair<Number, Number>> first_drop;
     std::pair<Number, Number> revoked_round{};
     std::string reason, disk_error;
     void event(std::string_view name, Number record, boost::json::object extra = {}) const;

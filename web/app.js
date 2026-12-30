@@ -16,7 +16,9 @@ function observe(v, time) {
   }
   const prior=h.last
   const log = (at,label) => h.log.unshift([at,label])
-  const breakLine = !v.valid || v.time_reversed || v.recording_gap_first && v.record!==prior?.record || (prior && (prior.sync_round!==v.sync_round ||
+  // 实时帧持续携带最近一次录制缺口，只有历史跨断档时才要断开走势。
+  const discontinuity = v.record!==prior?.record && (v.time_reversed || mode!=='live' && v.recording_gap_first)
+  const breakLine = !v.valid || discontinuity || (prior && (prior.sync_round!==v.sync_round ||
     prior.active_connection!==v.active_connection || prior.gap_count!==v.gap_count))
   if ((breakLine || v.sample_ms!=null && v.record!==prior?.record) && h.samples.at(-1)) h.samples.push(null)
   if (prior?.gap_count !== v.gap_count && v.gaps?.length) {
@@ -144,7 +146,8 @@ function showLive(frame) {
     status(v.connected??(v.type!=='disconnect'&&v.record),'在线','等待')+'</td><td>'+status(v.valid,'已同步','失效')+
     '</td><td>'+status(v.recording==='recording','正常',v.recording==='disabled'?'关闭':'中断')+'</td><td>'+status(v.feature_ready,'就绪',v.warming?'预热':'缺失')+
     '</td><td>'+number(v.rate,1)+'</td><td>'+number(v.processing_p50_us)+' / '+number(v.processing_p99_us)+
-    '</td><td>'+number(v.market_queue)+' / '+number(v.disk_queue)+'</td><td>'+
+    '</td><td>'+number(v.queue_us)+'</td><td>'+number(v.market_queue)+' / '+number(v.disk_queue)+
+    '</td><td>'+number(v.last_sync_ms)+'</td><td>'+
     (v.persist_lag_ms==null?number(v.lag_records)+' 条':number(v.persist_lag_ms)+' ms')+'</td><td>'+number(v.reconnects)+'</td></tr>').join('')
   if (!$('symbols').childElementCount || $('symbols').childElementCount!==frame.symbols.length)
     $('symbols').innerHTML=frame.symbols.map(v=>'<button>'+html(v.symbol)+'</button>').join('')
@@ -238,6 +241,13 @@ function chooseMode(next) {
 for (const button of document.querySelectorAll('[data-mode]'))
   button.onclick=()=>chooseMode(button.dataset.mode)
 
+const segmentLabel={writing:'录制中',waiting:'待确认',complete:'完整',partial:'部分可用',damaged:'校验异常'}
+function segmentNotes(dataset) {
+  return (dataset.segments||[]).map(s => {
+    const available=s.available_to==null?'尚未开放':s.available_to===s.last?'':'可读至 #'+s.available_to
+    return (segmentLabel[s.status]||'状态未知')+' #'+s.first+'–'+s.last+(available?' · '+available:'')
+  })
+}
 function dataset() {return registry.datasets.find(d=>d.id===$('dataset').value)}
 function selectDataset() {
   const current=dataset()
@@ -263,8 +273,10 @@ function selectDataset() {
   if (current.samples) {
     notes[0]='仅可见 '+current.count+' 个采样点 · '+current.samples.slice(0,16).join('、')+(current.count>16?'…':'')+' ms'
   }
-  if (current.unknown) notes.push('待确认尾段 #'+current.unknown[0]+'–'+(current.unknown[1]??'未知'))
-  for (const [first,last] of current.recording_gaps||[]) notes.push('录制缺口 #'+first+'–'+last)
+  if (current.unknown) notes.push('未核实 #'+current.unknown[0]+'–'+(current.unknown[1]??'未知'))
+  for (const [i,[first,last]] of (current.recording_gaps||[]).entries())
+    notes.push('录制缺口 #'+first+'–'+last+' · '+current.recording_gap_reasons[i])
+  for (const note of segmentNotes(current).reverse()) notes.push(note)
   for (const gap of current.gaps||[]) notes.push('行情缺口 #'+gap.record+' · 更新 '+gap.first+'–'+gap.last)
   $('ranges').textContent=notes.join('　｜　')
 }
@@ -300,7 +312,8 @@ async function connectOffline(generation,retry) {
   const state=await response.json()
   if (generation!==epoch) return
   registry=state
-  warn(registry.rejected.map(d=>d.id+(d.type==='csv'?' 未通过 L2 快照校验，成交或 K 线无法重建深度。':' 无可用的封存深度。')).join('　'))
+  warn(registry.rejected.map(d=>d.id+(d.type==='csv'?' 未通过 L2 快照校验，成交或 K 线无法重建深度。':
+    ' 无可用的封存深度。'+segmentNotes(d).join('　'))).join('　'))
   const jobs=registry.jobs.filter(job=>job.mode===mode)
   const job=jobs.find(item=>item.task_id===taskId) || jobs.at(-1)
   const choices=registry.datasets.filter(d=>mode!=='fault' || d.first_delta!=null)
