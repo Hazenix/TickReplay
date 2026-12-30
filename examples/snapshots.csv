@@ -1,0 +1,5 @@
+market,time_ms,symbol,snapshot_id,side,price,quantity
+spot,1000,ETHUSDT,a,bid,99.5,0.11
+spot,1000,ETHUSDT,a,ask,100.5,0.04
+spot,1500,ETHUSDT,b,bid,99,0.09
+spot,1500,ETHUSDT,b,ask,99.5,0.01
