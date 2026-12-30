@@ -1,4 +1,5 @@
 #include "feed/decoder.hpp"
+#include "replay/csv.hpp"
 #include <iostream>
 
 int main(int argc, char** argv) {
@@ -19,7 +20,14 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        std::cerr << "usage: tickreplay book [SYMBOL [TICK STEP]]\n";
+        if (argc == 9 && std::string_view(argv[1]) == "csv") {
+            Instrument instrument{argv[3], argv[7], argv[8]};
+            for (const auto& view : read_csv(argv[2], instrument, argv[4], argv[5], argv[6]))
+                std::cout << boost::json::serialize(view) << '\n';
+            return 0;
+        }
+        std::cerr << "usage: tickreplay book [SYMBOL [TICK STEP]]\n"
+                  << "       tickreplay csv FILE SYMBOL MARKET UTC ms TICK STEP\n";
     } catch (const std::exception& error) {
         std::cerr << "record=" << record << " " << error.what() << '\n';
     }
