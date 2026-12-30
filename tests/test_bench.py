@@ -20,6 +20,10 @@ if __name__ == "__main__":
 
     for enabled in (True, False):
         result = measure(sys.argv[1], 100, 1, enabled, enabled)
+        if sys.platform == "linux":
+            assert result["rss_source"] == "VmHWM" and result["rss_kib"] > 0
+        else:
+            assert result["rss_source"] == "ru_maxrss"
         assert result["commit"]["n"] == 100
         assert bool(result["render"]["n"]) == enabled
         assert result["persist"]["n"] == (100 if enabled else 0)

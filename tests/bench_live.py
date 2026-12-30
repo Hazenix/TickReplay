@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from queue import Queue
+import select
 import socket
 import subprocess
 import sys
@@ -35,6 +36,40 @@ def summarize(values):
         return {"n": 0, "p50_us": None, "p99_us": None}
     assert values[0] >= 0
     return {"n": n, "p50_us": values[(n-1)//2], "p99_us": values[(99*n-1)//100]}
+
+
+def high_water(pid):
+    # Linux 上 wait4 的 ru_maxrss 可能包含启动器在 exec 前的峰值。
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1])
+    except ProcessLookupError:
+        pass
+    return None
+
+
+def wait_usage(app, *, stop=False):
+    peak = None
+    if stop:
+        if sys.platform == "linux":
+            peak = high_water(app.pid)
+        app.terminate()
+    elif sys.platform == "linux":
+        # 观察内核累计高水位。pidfd 在子进程结束时立即唤醒，短任务读不到时保留空值。
+        fd = os.pidfd_open(app.pid)
+        try:
+            while not select.select([fd], [], [], .05)[0]:
+                peak = high_water(app.pid) or peak
+        finally:
+            os.close(fd)
+    _, status, usage = os.wait4(app.pid, 0)
+    app.returncode = os.waitstatus_to_exitcode(status)
+    assert app.returncode == 0, app.returncode
+    if sys.platform != "linux":
+        peak = usage.ru_maxrss // (1024 if sys.platform == "darwin" else 1)
+    return dict(cpu_s=round(usage.ru_utime + usage.ru_stime, 5), rss_kib=peak,
+                rss_source="VmHWM" if sys.platform == "linux" else "ru_maxrss")
 
 
 def measure(binary, rate, duration, disk, board, output=None):
@@ -87,10 +122,7 @@ def measure(binary, rate, duration, disk, board, output=None):
                     time.sleep(max(0, start + (j + 1)*.01 - time.monotonic()))
                 elapsed = time.monotonic() - start
                 time.sleep(.2)
-                app.terminate()
-                _, status, usage = os.wait4(app.pid, 0)
-                app.returncode = os.waitstatus_to_exitcode(status)
-                assert app.returncode == 0
+                usage = wait_usage(app, stop=True)
             finally:
                 if app.poll() is None:
                     app.terminate()
@@ -119,5 +151,4 @@ def measure(binary, rate, duration, disk, board, output=None):
                     render=summarize([v-c for _,c,v,_ in samples if v]),
                     persist=summarize([d-m for m,_,_,d in samples if d]),
                     market_peak=result["market_peak"], disk_peak=result["disk_peak"], invalid=invalid,
-                    cpu_s=round(usage.ru_utime+usage.ru_stime,4), bytes=files,
-                    rss_kib=usage.ru_maxrss // (1024 if sys.platform=="darwin" else 1))
+                    bytes=files, **usage)

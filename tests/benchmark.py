@@ -3,14 +3,12 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
-import sys
 import time
 from tempfile import TemporaryDirectory
 
-from bench_live import measure
+from bench_live import measure, wait_usage
 from test_integrity import seven, seven_views, verify
 from test_reference import synthetic, line, reference
 
@@ -93,16 +91,13 @@ def timed(binary, sample, stats):
     start_ms = time.time_ns() // 1_000_000
     start = time.monotonic()
     with subprocess.Popen([binary, "replay", sample], stdout=subprocess.DEVNULL) as child:
-        _, status, usage = os.wait4(child.pid, 0)
+        usage = wait_usage(child)
         elapsed = time.monotonic() - start
-        child.returncode = os.waitstatus_to_exitcode(status)
-        assert child.returncode == 0
     return dict(start_ms=start_ms, elapsed_s=round(elapsed,6),
                 records_per_s=round(stats["records"]/elapsed),
                 publications_per_s=round(stats["publications"]/elapsed),
                 updates_per_s=round(stats["updates"]/elapsed),
-                cpu_s=round(usage.ru_utime + usage.ru_stime, 5),
-                rss_kib=usage.ru_maxrss // (1024 if sys.platform=="darwin" else 1))
+                **usage)
 
 
 def order(versions, repeats):
