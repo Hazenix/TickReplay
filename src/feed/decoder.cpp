@@ -100,8 +100,12 @@ static Batch decode(const Instrument& instrument, const Message& message) {
 
 static json::array prices(const std::vector<Level>& levels) {
     json::array out;
+    out.reserve(levels.size());
     for (const auto& [price, quantity] : levels) {
-        out.emplace_back(json::array{price, quantity});
+        auto& pair = out.emplace_back(json::array_kind).as_array();
+        pair.reserve(2);
+        pair.emplace_back(price);
+        pair.emplace_back(quantity);
     }
     return out;
 }
