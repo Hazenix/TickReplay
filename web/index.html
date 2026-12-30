@@ -8,7 +8,7 @@
 <body>
 <header>
   <div class="brand"><svg viewBox="0 0 30 30" aria-hidden="true"><path d="M2 14h5l5-11 6 24 5-13h5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>TickReplay</div>
-  <nav aria-label="模式"><button data-mode="live" aria-pressed="true">实时行情</button><button data-mode="replay" aria-pressed="false">历史回放</button></nav>
+  <nav aria-label="模式"><button data-mode="live" aria-pressed="true">实时行情</button><button data-mode="replay" aria-pressed="false">历史回放</button><button data-mode="fault" aria-pressed="false">故障实验</button></nav>
   <div class="status"><span id="source"></span><span id="link" role="status">正在连接</span></div>
 </header>
 <main>
@@ -20,20 +20,42 @@
       <label>登记数据<select id="dataset" required></select></label>
       <label>起点 · UTC ms<input id="from" type="number" required></label>
       <label>终点 · UTC ms<input id="to" type="number" required></label>
+      <fieldset id="fault-plan" disabled hidden>
+        <label>触发记录<input id="trigger" type="number" min="1" required></label>
+        <label>故障类型<select id="action">
+          <option value="drop">缺失</option><option value="duplicate">重复</option>
+          <option value="delay">延迟</option><option value="reorder">相邻乱序</option>
+          <option value="disconnect">断线</option><option value="late-snapshot">旧快照晚到</option>
+          <option value="rate-limit">限流</option><option value="timeout">恢复超时</option>
+        </select></label>
+        <label id="duration-label" hidden><span></span><input id="duration" type="number" min="1" placeholder="按种子生成"></label>
+        <label>恢复依据<select id="recovery"><option value="recorded">原录制快照</option><option value="simulated">允许模拟快照</option></select></label>
+        <label>固定种子<input id="seed" type="number" min="0" max="9007199254740991" value="7" required></label>
+      </fieldset>
       <button id="create" type="submit">创建回放</button>
     </form>
     <div id="ranges" class="muted"></div>
     <div id="controls" hidden>
       <select id="tasks" aria-label="离线任务"></select>
-      <button data-action="resume">播放</button><button data-action="pause">暂停</button><button data-action="step">单步</button>
+      <div id="play-controls"><button data-action="resume">播放</button><button data-action="pause">暂停</button><button data-action="step">单步</button>
       <select id="speed" aria-label="倍速"><option value="0.1">0.1×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="10">10×</option><option value="full">全速</option></select>
-      <input id="target" type="number" aria-label="定位 UTC ms"><button data-action="seek">定位</button>
+      <input id="target" type="number" aria-label="定位 UTC ms"><button data-action="seek">定位</button></div>
+      <button id="repeat" hidden>复现原计划</button>
       <button data-action="stop" class="sell">停止</button>
     </div>
     <div id="progress" role="status" hidden></div>
     <div id="warning" class="warn" role="alert" hidden></div>
   </article>
   <div id="alert" role="alert" hidden></div>
+  <section id="experiment" hidden>
+    <article>
+      <h2>故障时间线 <small id="outcome"></small></h2>
+      <div id="report"></div>
+      <div id="moments" aria-label="对照时刻"></div>
+      <div id="instant" class="muted"></div>
+    </article>
+    <div id="comparison"><article id="normal"></article><article id="fault"></article></div>
+  </section>
   <section class="board">
     <article class="ladder">
       <h2>十档盘口 <small id="latest">等待同步</small></h2>

@@ -3,6 +3,7 @@
 #include <iostream>
 #include <optional>
 #include <random>
+#include <thread>
 
 namespace tick {
 namespace {
@@ -42,33 +43,36 @@ struct Experiment {
     std::string observation = "unknown";
     Number fault_connection = 0, fault_round = 0, new_round = 0;
 
-    void compare(const Message& source, Number now, bool delivered) {
+    json::array compare(const Message& source, Number now, bool delivered) {
+        json::array milestones;
         clock_ms = now;
         bool aligned = normal.valid == receiver.valid && normal.last == receiver.last &&
             normal.top_bids() == receiver.top_bids() && normal.top_asks() == receiver.top_asks();
-        auto mark = [&] {
+        auto mark = [&](std::string_view phase) {
+            milestones.emplace_back(phase);
             return json::object{{"record", source.record}, {"virtual_ms", now},
                                 {"delivery", delivered ? json::value(delivery) : nullptr},
                                 {"normal_L", normal.last}, {"fault_L", receiver.last}};
         };
         bool gap_mismatch = !same_gap(normal, receiver);
-        if (difference.is_null() && (!aligned || gap_mismatch)) difference = mark();
-        if (!delivered) return;
+        if (difference.is_null() && (!aligned || gap_mismatch)) difference = mark("first_difference");
+        if (!delivered) return milestones;
         const auto& disposition = observed.at("disposition");
         if (!first_gap && disposition == "gap" && gap_mismatch) first_gap = source.record;
         if (invalidated.is_null() && !receiver.valid && (normal.valid || gap_mismatch) &&
             (disposition == "gap" || disposition == "disconnect" || disposition == "invalid")) {
-            invalidated = mark();
+            invalidated = mark("invalidated");
             observation = disposition.as_string();
             fault_connection = source.connection;
             fault_round = source.round;
             new_round = receiver.sync_round;
         }
-        if (invalidated.is_null() || !recovered.is_null()) return;
-        if (resync.is_null() && disposition == "waiting_snapshot") resync = mark();
+        if (invalidated.is_null() || !recovered.is_null()) return milestones;
+        if (resync.is_null() && disposition == "waiting_snapshot") resync = mark("resync");
         if (observed.at("type") == "snapshot" &&
-            (disposition == "applied" || disposition == "waiting_bridge")) snapshot = mark();
-        if (aligned && receiver.valid) recovered = mark();
+            (disposition == "applied" || disposition == "waiting_bridge")) snapshot = mark("snapshot");
+        if (aligned && receiver.valid) recovered = mark("recovered");
+        return milestones;
     }
 
     void simulated_snapshot(Message msg) {
@@ -117,13 +121,14 @@ struct Experiment {
                 (*view)["recording_gap_last"] = header.gap_last;
             }
         }
-        compare(source, now, delivered);
+        auto milestones = compare(source, now, delivered);
+        if (action != "pass" && action != "waiting") milestones.emplace_back(action);
         emit({{"kind", "event"}, {"mode", "fault"}, {"symbol", plan.symbol},
               {"batch", header.batch}, {"source", header.source}, {"action", action},
               {"source_record", source.record}, {"source_receive_ms", source.receive_ms},
               {"delivery", delivered ? json::value(delivery) : nullptr}, {"virtual_ms", now},
               {"snapshot_origin", action == "simulated_snapshot" ? "normal" : source.type == "snapshot" ? "recorded" : ""},
-              {"normal_advanced", normal_advanced}, {"normal", original}, {"fault", observed}});
+              {"milestones", std::move(milestones)}, {"normal_advanced", normal_advanced}, {"normal", original}, {"fault", observed}});
     }
 
     void release(Number now) {
@@ -281,8 +286,16 @@ void run_fault(const FaultPlan& plan, const FaultVisitor& emit) {
 }
 
 int fault_command(int argc, char** argv) {
-    run_fault(fault_plan(argc, argv), [](const json::object& view) {
+    bool observe = argc > 6 && std::string_view(argv[argc - 1]) == "--observe";
+    auto plan = fault_plan(argc - int(observe), argv);
+    run_fault(plan, [frames = observe ? 5 : 0](const json::object& view) mutable {
         std::cout << json::serialize(view) << '\n';
+        // 看板只在关键帧短暂停留。暂停使用现实时间，不改变故障计划或虚拟时钟。
+        if (frames && view.at("kind") == "event" && !view.at("milestones").as_array().empty()) {
+            --frames;
+            std::cout.flush();
+            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        }
     });
     return 0;
 }

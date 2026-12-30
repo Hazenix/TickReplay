@@ -31,6 +31,12 @@ private:
         void read_output();
         void stop(std::string reason);
     };
+    struct Delta {
+        int64_t record, receive_ms;
+        bool past_snapshot, adjacent;
+    };
+    std::map<std::string, std::vector<Delta>> deltas;
+    void append_fault(const boost::json::object& request, std::vector<std::string>& args) const;
     std::string binary;
     boost::json::array datasets, rejected;
     std::map<std::string, std::vector<int64_t>> sample_times;

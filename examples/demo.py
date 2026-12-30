@@ -73,4 +73,10 @@ if __name__ == "__main__":
         options = sys.argv[3:]
         if "--web" in options and "--datasets" not in options:
             options.extend(["--datasets", register_examples(sys.argv[1], Path(tmp))])
-        raise SystemExit(subprocess.call([sys.argv[1], "live", sys.argv[2], *exchange.options, *options]))
+        with subprocess.Popen([sys.argv[1], "live", sys.argv[2], *exchange.options, *options]) as capture:
+            try:
+                raise SystemExit(capture.wait())
+            except KeyboardInterrupt:
+                # subprocess.call 会在很短的等待后强杀子进程，不能让最后一段失去确认。
+                capture.terminate()
+                raise SystemExit(capture.wait())
