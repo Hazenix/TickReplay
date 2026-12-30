@@ -54,6 +54,7 @@ for failure in ("low_space", "disk_full", "sync_failed"):
         resumed = next(v for v in history if "recording_gap_first" in v)
         end = resumed["record"] - 1
         assert resumed["recording_gap_first"] == 9 and resumed["recording_gap_last"] == end >= 12
+        assert resumed["recording_gap_reason"] == failure
         assert resumed["valid"] and resumed["warming"] and resumed["avg_spread_60s"] is None
         assert resumed["type"] == "delta" and resumed["L"] == data[end]["L"]
         assert [v["record"] for v in history] == [v["record"] for v in data if not 9 <= v["record"] <= end]
@@ -63,23 +64,30 @@ for failure in ("low_space", "disk_full", "sync_failed"):
                 assert original[key] == view[key], (key, original, view)
         gap = seek(path, data[10]["receive_ms"])
         assert gap["reason"] == "recording_gap" and not gap["valid"] and gap["unknown"] == [9, end], gap
+        assert gap["recording_gap_reason"] == failure
         assert seek(path, data[7]["receive_ms"])["record"] == 8
         restored = seek(path, resumed["receive_ms"])
         assert restored["warming"] and restored["L"] == resumed["L"]
         assert seek(path, data[-2]["receive_ms"])["avg_spread_60s"] == 20
         report, = run("inspect", path)
         assert report["recording_gaps"] == [[9, end]] and report["verified"] == data[-1]["record"], report
+        assert report["recording_gap_reasons"] == [failure]
         output = root / "export.csv"
         run("export", output, "replay", path, "BTCUSDT")
         with output.open() as stream:
             rows = list(csv.DictReader(stream))
         assert [int(v["source_record"]) for v in rows] == [v["record"] for v in history]
+        assert rows[8]["recording_gap_reason"] == failure
         assert rows[8]["recording_gap_first"] == "9" and int(rows[8]["recording_gap_last"]) == end
-        event_rows = run("fault", path, "BTCUSDT", "duplicate", str(end + 2))
+        # 恢复后的下一条可能是补深快照，故障只注入后续第一条增量。
+        target = next(v for v in history if v["record"] > end + 1 and v["type"] == "delta")
+        event_rows = run("fault", path, "BTCUSDT", "duplicate", str(target["record"]))
+        assert any(v.get("action") == "duplicate" and v["source_record"] == target["record"] for v in event_rows)
         resumed_event = next(v for v in event_rows if v.get("source_record") == end + 1)
         for key in ("normal", "fault"):
             assert resumed_event[key]["valid"] and resumed_event[key]["L"] == resumed["L"]
             assert resumed_event[key]["recording_gap_first"] == 9
+            assert resumed_event[key]["recording_gap_reason"] == failure
         assert event_rows[-1]["first_difference"] is None
         if failure == "low_space":
             anchor, = path.glob("*.start")

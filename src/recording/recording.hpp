@@ -14,6 +14,7 @@ struct Header {
     std::string batch, source;
     std::shared_ptr<const Book> anchor;
     Number gap_first = 0, gap_last = 0;
+    std::string gap_reason;
 };
 
 struct SegmentLimits {

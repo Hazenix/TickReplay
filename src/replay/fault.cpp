@@ -117,6 +117,7 @@ struct Experiment {
         if (now < plan.from) return;
         if (header.anchor && source.record == header.gap_last + 1) {
             for (auto* view : {&original, &observed}) {
+                (*view)["recording_gap_reason"] = header.gap_reason;
                 (*view)["recording_gap_first"] = header.gap_first;
                 (*view)["recording_gap_last"] = header.gap_last;
             }

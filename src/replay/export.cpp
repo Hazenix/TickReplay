@@ -77,6 +77,7 @@ std::vector<std::string> columns() {
     for (std::string side : {"bid", "ask"})
         for (int level = 1; level <= 10; ++level)
             for (auto field : {"_price_", "_qty_"}) names.push_back(side + field + std::to_string(level));
+    names.push_back("recording_gap_reason");
     return names;
 }
 
