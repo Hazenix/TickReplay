@@ -5,6 +5,9 @@
 namespace tick {
 
 void log_event(boost::json::object event);
+#ifdef __linux__
+void limit_offline(std::string_view parent);
+#endif
 void preflight(const std::filesystem::path& root);
 
 class CaptureLock {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "feed/decoder.hpp"
+#include <algorithm>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -39,6 +40,11 @@ public:
         messages.pop_front();
         bytes -= size_of(*msg);
         return msg;
+    }
+
+    size_t pressure_percent() {
+        std::lock_guard lock(mutex);
+        return std::max(messages.size() * 100 / capacity, bytes * 100 / byte_limit);
     }
 
     size_t size() {

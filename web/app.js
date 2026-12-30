@@ -279,11 +279,11 @@ function showJob(frame) {
   $('link').className='buy'
   $('source').textContent=sourceLabel[registry.datasets.find(d=>d.id===frame.dataset)?.source]||'历史数据'
   $('controls').hidden=$('progress').hidden=false
-  $('progress').textContent=frame.symbol+'　'+stateLabel[frame.state]+'　记录 #'+(frame.record??'—')+
+  $('progress').textContent=frame.symbol+'　'+(frame.throttled?'采集积压，暂缓执行':stateLabel[frame.state])+'　记录 #'+(frame.record??'—')+
     '　虚拟时间 '+(frame.record?frame.virtual_ms:'—')+' ms　区间 '+frame.from+'–'+frame.to+
     (frame.reason?'　'+(frame.reason==='user'?'手动停止':frame.reason):'')
   for (const field of $('controls').querySelectorAll('button[data-action],input,#speed'))
-    field.disabled=!['paused','running','starting'].includes(frame.state)
+    field.disabled=!['paused','running','starting'].includes(frame.state) || (frame.throttled && field.dataset.action!=='stop')
   if (mode==='fault') return showExperiment(frame)
   if (frame.speed!=null && document.activeElement!==$('speed')) $('speed').value=frame.speed
   if (frame.view) {

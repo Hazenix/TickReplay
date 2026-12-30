@@ -1,6 +1,7 @@
 #pragma once
 
 #include <boost/json.hpp>
+#include <chrono>
 #include <list>
 #include <map>
 #include <string>
@@ -16,7 +17,7 @@ struct Jobs {
     const boost::json::object* find(const std::string& id) const;
     boost::json::object create(const boost::json::object& input);
     boost::json::object control(const boost::json::object& input);
-    void poll();
+    void poll(size_t pressure);
     const std::string token;
 
 private:
@@ -25,6 +26,8 @@ private:
         int channel = -1;
         std::string pending;
         boost::json::object state;
+        std::chrono::steady_clock::time_point suspended;
+        void throttle(bool pause, size_t pressure);
         ~Child();
         void launch(std::vector<std::string> args);
         void update(boost::json::object event);
@@ -42,6 +45,7 @@ private:
     std::map<std::string, std::vector<int64_t>> sample_times;
     std::map<std::string, std::vector<std::string>> arguments;
     std::list<Child> children;
+    bool high = false, congested = false;
 };
 
 } // namespace tick
