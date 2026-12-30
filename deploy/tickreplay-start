@@ -6,6 +6,10 @@ fail() {
     exit 78
 }
 
+if [ -n "${TICKREPLAY_DATASETS:-}" ]; then
+    [ -f "$TICKREPLAY_DATASETS" ] && [ -r "$TICKREPLAY_DATASETS" ] || fail "unreadable dataset registry"
+fi
+
 case "${TICKREPLAY_MODE:-disabled}" in
     mock)
         [ -n "${TICKREPLAY_MOCK_PORT:-}" ] || fail "missing mock port"
@@ -27,4 +31,7 @@ case "${TICKREPLAY_MODE:-disabled}" in
 esac
 [ "$(id -u)" -ne 0 ] || fail "non-root account required"
 [ -w "${STATE_DIRECTORY:-}" ] || fail "state directory not writable"
+if [ -n "${TICKREPLAY_DATASETS:-}" ]; then
+    set -- "$@" --datasets "$TICKREPLAY_DATASETS"
+fi
 exec /usr/local/bin/tickreplay live "$STATE_DIRECTORY/capture" "$@" --all --web 8080
