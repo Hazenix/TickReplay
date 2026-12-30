@@ -4,12 +4,14 @@
 #include "replay/csv.hpp"
 #include "replay/play.hpp"
 #include "replay/fault.hpp"
+#include "replay/export.hpp"
 #include <iostream>
 
 int main(int argc, char** argv) {
     using namespace tick;
     Number record = 0;
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "export") return export_command(argc, argv);
         if (argc > 1 && std::string_view(argv[1]) == "fault") return fault_command(argc, argv);
         if (argc > 1 && std::string_view(argv[1]) == "live") return live_command(argc, argv);
         if (argc == 4 && std::string_view(argv[1]) == "seek") {
