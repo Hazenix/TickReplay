@@ -14,6 +14,7 @@ struct LaneLimits {
     Number market_delay_ms = 0, disk_delay_ms = 0;
     Number stop_at = 0, resume_at = 0;
     std::string failure;
+    std::string_view measure;
 };
 
 enum class DepthRequest { none, initial, refresh };
@@ -37,7 +38,13 @@ struct Lane {
     bool process_batch(bool draining);
     bool write_batch(bool draining);
     void finish();
-    boost::json::object view();
+    boost::json::object view(bool dashboard = false);
+
+    // 仅回环压测启用。各线程只写自己的时间，全部退出后再汇总。
+    struct Sample { Number ingress = 0, commit = 0, dashboard = 0, durable = 0; };
+    std::vector<Sample> samples;
+    void confirm_durable();
+    void report_samples() const;
 
     // 仅由行情线程持有。
     Book book;

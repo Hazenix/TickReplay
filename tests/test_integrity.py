@@ -7,10 +7,14 @@ from test_recovery import seven
 
 def verify(view, **expected):
     for key, value in expected.items():
-        if view.get(key) != value:
-            raise AssertionError(f"{view['symbol']} batch={view['batch']} record={view['record']} "
+        if key not in view or view[key] != value:
+            actual = view.get(key, "<missing>")
+            if isinstance(value, list) and isinstance(actual, list) and len(value) == len(actual):
+                i = next(i for i, pair in enumerate(zip(value, actual)) if pair[0] != pair[1])
+                key, value, actual = f"{key}[{i}]", value[i], actual[i]
+            raise AssertionError(f"{view.get('symbol')} batch={view.get('batch')} record={view.get('record')} "
                                  f"U={view.get('U')} u={view.get('u')} field={key} "
-                                 f"expected={value!r} actual={view.get(key)!r}")
+                                 f"expected={value!r} actual={actual!r}")
 
 
 def seven_views(views):

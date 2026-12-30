@@ -63,7 +63,7 @@ struct Dashboard::Server {
                            {"rss_bytes", memory_bytes()}, {"free_bytes", ec ? nullptr : json::value(space.available)}};
         json::array symbols;
         for (size_t i = 0; i < lanes.size(); ++i) {
-            auto state = lanes[i]->view();
+            auto state = lanes[i]->view(true);
             auto& sample = samples[i];
             auto received = state.at("received").as_int64();
             auto instant = steady_clock::now();

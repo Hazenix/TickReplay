@@ -14,7 +14,9 @@ using namespace std::chrono;
 
 Lane::Lane(std::filesystem::path root, Header metadata, LaneLimits limits)
     : header(std::move(metadata)), dir(root / header.batch / header.instrument.symbol), limits(limits),
-      market(limits.market_capacity), disk(limits.disk_capacity) {}
+      market(limits.market_capacity), disk(limits.disk_capacity) {
+    if (!limits.measure.empty()) samples.resize(32768);
+}
 
 Number Lane::elapsed_us() const {
     return duration_cast<microseconds>(Clock::now() - started).count();
@@ -58,10 +60,10 @@ bool Lane::enqueue(const SharedMessage& message) {
     if (message->type == "connect") connected = true;
     if (message->type == "disconnect") connected = false;
     if (message->type == "disconnect") revoke(*message, message->raw);
-    if (!disk.push(message)) {
-        interrupt("disk_queue_full", message->record, message->receive_ms);
+    if (limits.measure != "memory") {
+        if (!disk.push(message)) interrupt("disk_queue_full", message->record, message->receive_ms);
+        disk_peak = std::max({size_t{1}, disk_peak.load(), disk.size()});
     }
-    disk_peak = std::max({size_t{1}, disk_peak.load(), disk.size()});
     if (!market.push(message)) {
         revoke(*message, "market_queue_full");
         if (++market_drops == 1) event("market_queue_full", message->record);
@@ -72,7 +74,7 @@ bool Lane::enqueue(const SharedMessage& message) {
     return true;
 }
 
-json::object Lane::view() {
+json::object Lane::view(bool dashboard) {
     std::shared_ptr<const json::object> saved;
     std::string invalid_reason, recording_error;
     Number gap_first, gap_last, missing, position, confirmed;
@@ -91,6 +93,11 @@ json::object Lane::view() {
             if (saved->at("record").as_int64() <= revoked || generation <= revoked_round)
                 invalid_reason = reason;
             else if (!online) invalid_reason = "disconnected";
+            else if (dashboard && !samples.empty()) {
+                auto record = saved->at("record").as_int64();
+                if (size_t(record) < samples.size() && !samples[record].dashboard)
+                    samples[record].dashboard = elapsed_us();
+            }
         }
         recording_error = disk_error;
         gap_first = first_lost;
@@ -118,7 +125,8 @@ json::object Lane::view() {
         out["recording_gap_first"] = gap_first;
         out["recording_gap_last"] = gap_last;
     }
-    out["recording"] = recording_error.empty() ? "recording" : "interrupted";
+    out["recording"] = limits.measure == "memory" ? "disabled" :
+        recording_error.empty() ? "recording" : "interrupted";
     out["recording_error"] = recording_error;
     out["verified"] = confirmed;
     out["received"] = position;
@@ -153,14 +161,20 @@ bool Lane::process_batch(bool draining) {
         }
         auto current = recorded_view(book, header, *message);
         auto committed = elapsed_us();
+        if (size_t(message->record) < samples.size() && message->type == "delta" &&
+            current.at("disposition") == "applied") {
+            auto& sample = samples[message->record];
+            sample.ingress = message->ingress_us;
+            sample.commit = committed;
+        }
         current.erase("raw");
         bool restart = !anchor.empty() && current.at("disposition") == "applied";
         if (restart) resumed_event_ms = book.feature_event_ms;
         std::string checkpoint;
         if (restart) checkpoint = std::move(anchor);
-        else if (resumed_event_ms < 0 || book.feature_event_ms - resumed_event_ms >= 60'000)
+        else if (limits.measure != "memory" && (resumed_event_ms < 0 || book.feature_event_ms - resumed_event_ms >= 60'000))
             checkpoint = checkpoints.capture(book, current);
-        if (!results.push(std::make_shared<const Message>(Message{message->record, message->receive_ms,
+        if (limits.measure != "memory" && !results.push(std::make_shared<const Message>(Message{message->record, message->receive_ms,
                 0, 0, restart ? "resume" : "confirm", std::move(checkpoint)})))
             interrupt("result_queue_full", message->record, message->receive_ms);
 
@@ -250,6 +264,27 @@ void Lane::resume(const Message& message, const Message& confirmation) {
     event("recording resumed", message.record, {{"gap_first", gap_first}, {"gap_last", message.record - 1}});
 }
 
+void Lane::confirm_durable() {
+    Number upto = recorder->verified();
+    if (!samples.empty() && upto > verified) {
+        auto now = elapsed_us();
+        for (Number i = verified + 1; i <= upto && size_t(i) < samples.size(); ++i)
+            samples[i].durable = now;
+    }
+    verified = upto;
+}
+
+void Lane::report_samples() const {
+    if (samples.empty()) return;
+    json::array observations;
+    for (const auto& point : samples)
+        if (point.commit) observations.emplace_back(json::array{point.ingress, point.commit, point.dashboard, point.durable});
+    event("mock_measure", received, {{"samples", std::move(observations)},
+        {"truncated", size_t(received.load()) >= samples.size()},
+        {"market_peak", market_peak.load()}, {"disk_peak", disk_peak.load()},
+        {"market_drops", market_drops.load()}, {"disk_drops", disk_drops.load()}});
+}
+
 bool Lane::write_batch(bool draining) {
     if (!ready || (!draining && elapsed_us() < next_disk)) return false;
     bool worked = false;
@@ -307,7 +342,7 @@ bool Lane::write_batch(bool draining) {
         }
         if (recorder && !failed) {
             recorder->poll(elapsed_us() / 1000);
-            verified = recorder->verified();
+            confirm_durable();
         }
     } catch (const std::exception& error) {
         if (recorder) verified = recorder->published();
@@ -326,7 +361,7 @@ void Lane::finish() {
     if (!recorder || failed) return;
     try {
         recorder->finish();
-        verified = recorder->verified();
+        confirm_durable();
     } catch (const std::exception& error) {
         verified = recorder->published();
         interrupt(error.what(), verified + 1, duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());

@@ -11,13 +11,19 @@ namespace tick {
 int record_command(int argc, char** argv) {
     using namespace std::chrono;
     Book book;
+    bool replay = std::string_view(argv[1]) == "replay";
+    bool all_levels = replay && argc == 4 && std::string_view(argv[3]) == "--known";
     auto publish = [&](const Header& header, const Message& msg) {
         auto view = recorded_view(book, header, msg);
+        if (all_levels) {
+            view["known_bids"] = book.valid ? known_levels(book.bids) : boost::json::array{};
+            view["known_asks"] = book.valid ? known_levels(book.asks) : boost::json::array{};
+        }
         std::cout << boost::json::serialize(view) << std::endl;
         return view;
     };
-    if (std::string_view(argv[1]) == "replay") {
-        if (argc != 3) throw std::invalid_argument("usage: replay DIR");
+    if (replay) {
+        if (argc != 3 && !all_levels) throw std::invalid_argument("usage: replay DIR [--known]");
         read_recording(argv[2], publish);
         return 0;
     }
