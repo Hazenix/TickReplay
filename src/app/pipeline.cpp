@@ -181,17 +181,20 @@ bool Lane::process_batch(bool draining) {
                 0, 0, restart ? "resume" : "confirm", std::move(checkpoint)})))
             interrupt("result_queue_full", message->record, message->receive_ms);
 
-        bool need = current.at("disposition") == "waiting_snapshot" || current.at("disposition") == "old_snapshot";
+        // 网络收到响应后，行情队列中可能仍有元数据、控制消息和待衔接增量。
+        // 以连接和同步轮次去重，同一轮内仅确认快照过旧后才需要重取。
+        auto generation = std::pair{book.connection, book.sync_round};
+        bool initial = current.at("disposition") == "old_snapshot" ||
+            (current.at("disposition") == "waiting_snapshot" && requested_snapshot != generation);
+        if (initial) requested_snapshot = generation;
         // 补深仅由继续推进的增量触发。静默、重复包或快照响应本身都不能形成取快照循环。
         bool refresh = message->type == "delta" && current.at("disposition") == "applied" &&
             message->mono_ms >= next_depth_check &&
             (current.at("bid_coverage") != "full" || current.at("ask_coverage") != "full");
         if (refresh) next_depth_check = message->mono_ms + 100;
-        if (refresh || (need && !waiting) || current.at("disposition") == "old_snapshot" ||
-            book.valid != was_valid || previous_round != book.sync_round)
-            sync(book.connection, book.sync_round, book.valid, need ? DepthRequest::initial :
+        if (refresh || initial || book.valid != was_valid || previous_round != book.sync_round)
+            sync(book.connection, book.sync_round, book.valid, initial ? DepthRequest::initial :
                  refresh ? DepthRequest::refresh : DepthRequest::none);
-        waiting = need;
         if (message->type == "disconnect" && invalid < 0) invalid = message->mono_ms;
         if (message->type == "connect") {
             subscribed = message->mono_ms;

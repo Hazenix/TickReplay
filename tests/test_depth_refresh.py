@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 from live_fixture import Exchange, Feed, frame
+from threading import Event
 import time
 from test_record import run, Path, TemporaryDirectory
 from test_seek import seek
@@ -22,6 +23,22 @@ def depth(last, bids=(), first=None, symbol="BTCUSDT"):
 def line(time, payload, generation="1\t1"):
     kind = "snapshot" if "lastUpdateId" in payload else "delta"
     return f"{time}\t{generation}\t{kind}\t" + json.dumps(payload)
+
+
+class CachedControls(Feed):
+    def stream(self, symbol):
+        self.wfile.write(frame(json.dumps(depth(101, first=98)).encode()))
+        if self.server.requested.wait(2):
+            # 首个增量后已收到精度元数据；先确保下个增量送达，再返回快照。
+            self.wfile.write(frame(json.dumps(depth(102)).encode()) + frame(b"heartbeat", 9))
+            if self.rfile.read(1) == b"\x8a":
+                self.server.delivered.set()
+            self.rfile.read()
+
+    def snapshot(self, symbol):
+        self.server.requested.set()
+        if self.server.delivered.wait(2):
+            self.send_json(snapshot(100, 12))
 
 
 class Refill(Feed):
@@ -182,6 +199,16 @@ if __name__ == "__main__":
             assert located["checkpoint"] == checkpoint and located["bid_floor"] == 89
             for field in ("bids", "asks", "version", "L", "feature_event_ms", "imbalance5", "avg_spread_60s"):
                 assert located[field] == captured[located["record"] - 1][field], field
+
+    with TemporaryDirectory() as temp, Exchange(Path(temp), CachedControls) as exchange:
+        exchange.requested, exchange.delivered = Event(), Event()
+        views = run("live", Path(temp) / "capture", *exchange.options, "--mock-market-ms", "60",
+                    "--mock-fast", "--duration-ms", "690")
+        first_delta, next_delta = [i for i, v in enumerate(views) if v["type"] == "delta"]
+        assert any(v["type"] == "control" for v in views[first_delta + 1:next_delta])
+        assert [v["disposition"] for v in views if v["type"] == "delta"] == ["waiting_snapshot"] * 2
+        assert sum(path.startswith("/api/v3/depth?") for path in exchange.paths) == 1, exchange.paths
+        assert any(v["valid"] and v["L"] == 102 and v["version"] == 1 for v in views)
 
     views, requests = live(Refill, "--all")
     assert [n for _, n, _ in requests[:3]] == [1, 1, 1], requests

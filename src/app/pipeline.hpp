@@ -51,7 +51,7 @@ struct Lane {
     CheckpointTimer checkpoints;
     Number last_valid_ms = 0, invalid = -1, subscribed = 0, snapshot = 0, attempt = 0;
     Number next_market = 0, resumed_event_ms = -1, next_depth_check = 0;
-    bool waiting = false;
+    std::pair<Number, Number> requested_snapshot{};
     std::deque<Number> processing_times;
     boost::json::value last_recovery;
 
