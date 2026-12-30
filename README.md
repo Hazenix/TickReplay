@@ -4,10 +4,10 @@
 
 ## 本地构建
 
-需要支持 C++20 的 GCC 或 Clang、CMake 3.20+、Boost.JSON、Boost.Beast、OpenSSL 和 Python 3。以 Debian 13 为例，在安装依赖后从仓库根目录运行以下命令。
+需要支持 C++20 的 GCC 或 Clang、CMake 3.20+、Boost.JSON、Boost.Beast、OpenSSL 和 Python 3.9+。Linux 的进程隔离测试还需 `/proc`、支持 `pidfd_open` 的内核及 `ionice`。以 Debian 13 为例，在安装依赖后从仓库根目录运行以下命令。
 
 ```sh
-sudo apt-get install g++ cmake ninja-build libboost-json-dev libssl-dev openssl python3
+sudo apt-get install g++ cmake ninja-build libboost-json-dev libssl-dev openssl python3 util-linux
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 2
 ctest --test-dir build --output-on-failure
@@ -51,7 +51,7 @@ python3 examples/demo.py build/tickreplay "$(mktemp -d)/capture" --all --web 808
 
 看板通过 `GET /api/jobs` 获取登记结果和任务进度。`POST /api/jobs` 和 `POST /api/control` 仅接受同源 JSON 请求，使用本次服务返回的 `X-TickReplay-Session` 令牌。页面只传登记编号。最多并行 8 个离线任务，保留最近 32 个任务的状态。页面刷新保留任务，服务进程重启后任务结束。
 
-[Linux 常驻与监控](deploy/README.md)使用非特权用户。可在服务配置中设置 `TICKREPLAY_DATASETS` 指向服务可读的登记表。用 SSH 隧道访问回环端口。参见[持续采样](deploy/soak.md)和[验收记录](docs/验收记录.md)。
+[Linux 常驻与监控](deploy/README.md)使用非特权用户。可在服务配置中设置 `TICKREPLAY_DATASETS` 指向服务可读的登记表。用 SSH 隧道访问回环端口。参见[持续采样](deploy/soak.md)、[资源隔离](docs/资源隔离.md)和[验收记录](docs/验收记录.md)。
 
 ## 离线看一次缺口和恢复
 
