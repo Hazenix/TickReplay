@@ -10,7 +10,8 @@ namespace tick {
 struct FaultPlan {
     std::filesystem::path dir;
     std::string symbol, action;
-    Number seed = 0, delay_ms = 0;
+    std::string recovery = "recorded";
+    Number seed = 0, delay_ms = 0, retry_ms = 0, timeout_ms = 0;
     Number record = 0, from = 0, to = std::numeric_limits<Number>::max();
 };
 
