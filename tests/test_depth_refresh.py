@@ -1,5 +1,7 @@
 """只有同一轮可衔接的补深快照可以扩展连续覆盖；回放与定位走相同路径。"""
 import json
+import subprocess
+import sys
 from live_fixture import Exchange, Feed, frame
 import time
 from test_record import run, Path, TemporaryDirectory
@@ -90,19 +92,53 @@ class LateRefresh(Feed):
             self.send_json(snapshot(100, 2))
 
 
-def live(handler, duration, *options):
+def observe(root, exchange, handler, options):
+    # 终端优先撤销旧报价。逐条比较前等各路末条增量和随后的静默提示都已发布，
+    # 防止停机撤销恰好覆盖队列中的最后一条。超时只用于诊断，不能视为完成。
+    command = [sys.argv[1], "live", root / "capture", *exchange.options, "--mock-fast",
+               "--duration-ms", "5000", *options]
+    final = 101 if handler is LateRefresh else 148
+    expected = 3 if "--all" in options else 1
+    stale_pending = handler is LateRefresh
+    views, latest, last_delta, silent = [], {}, {}, set()
+    stopped = False
+    with subprocess.Popen(command, text=True, stdout=subprocess.PIPE) as process:
+        for line in process.stdout:
+            view = json.loads(line)
+            symbol = view["symbol"]
+            views.append(view)
+            latest[symbol] = view
+            if view["type"] == "delta":
+                last_delta[symbol] = view["mono_ms"]
+                silent.discard(symbol)
+            elif view["type"] == "snapshot" and view["disposition"] == "stale":
+                stale_pending = False
+            elif (view["type"] == "control" and view["L"] == final and view["valid"]
+                  and view["mono_ms"] - last_delta[symbol] >= 200):
+                silent.add(symbol)
+            if not stopped and not stale_pending and len(silent) == expected and all(
+                    v["record"] == v["received"] for v in latest.values()):
+                stopped = True
+                process.terminate()
+    assert stopped and process.returncode == 0, (handler, silent, latest)
+    return views
+
+
+def live(handler, *options):
     with TemporaryDirectory() as temp:
         root = Path(temp)
         with Exchange(root, handler) as exchange:
             exchange.positions, exchange.requests = {}, []
-            views = run("live", root / "capture", *exchange.options, "--mock-fast",
-                        "--duration-ms", str(duration), *options)
+            views = observe(root, exchange, handler, options)
         for symbol in exchange.positions:
             current = [view for view in views if view["symbol"] == symbol]
             stored = run("replay", root / "capture" / current[0]["batch"] / symbol)
-            for key in ("record", "L", "valid", "version", "bid_coverage", "bids", "asks",
-                        "feature_event_ms", "avg_spread_60s", "imbalance5"):
-                assert [v[key] for v in current] == [v[key] for v in stored], (symbol, key)
+            assert len(current) == len(stored), (symbol, len(current), len(stored))
+            for rendered, replayed in zip(current, stored):
+                for key in ("record", "type", "L", "valid", "version", "bid_coverage", "ask_coverage",
+                            "bids", "asks", "feature_event_ms", "avg_spread_60s", "imbalance5"):
+                    assert rendered[key] == replayed[key], (symbol, rendered["record"], rendered["type"],
+                            key, rendered[key], replayed[key], rendered["reason"], replayed["reason"])
         return views, exchange.requests
 
 
@@ -147,7 +183,7 @@ if __name__ == "__main__":
             for field in ("bids", "asks", "version", "L", "feature_event_ms", "imbalance5", "avg_spread_60s"):
                 assert located[field] == captured[located["record"] - 1][field], field
 
-    views, requests = live(Refill, 1730, "--all")
+    views, requests = live(Refill, "--all")
     assert [n for _, n, _ in requests[:3]] == [1, 1, 1], requests
     for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT"):
         observed = [v for v in views if v["symbol"] == symbol and v["valid"]]
@@ -164,14 +200,14 @@ if __name__ == "__main__":
             assert observed[-1]["bids"][0][0] == (1980 if symbol == "BTCUSDT" else 2000)
             assert observed[-1]["feature_ready"]
 
-    views, requests = live(Priority, 1720, "--all")
+    views, requests = live(Priority, "--all")
     ordinary = next(t for s, n, t in requests if s == "ETHUSDT" and n == 2)
     refreshes = [t for s, n, t in requests if s != "ETHUSDT" and n > 1]
     assert len(refreshes) == 1 and refreshes[0] - ordinary >= .31, requests
     assert all(v["L"] == 148 and v["gap_count"] == 0 for v in views if v["type"] == "disconnect")
     assert not any(v["type"] == "disconnect" and v["reason"] != "stopped" for v in views)
 
-    views, requests = live(LateRefresh, 1260)
+    views, requests = live(LateRefresh)
     stale = next(v for v in views if v["type"] == "snapshot" and v["disposition"] == "stale")
     assert stale["connection"] == 1 and stale["active_connection"] == 2
     assert stale["L"] == 101 and stale["valid"] and stale["bid_coverage"] == "partial"
