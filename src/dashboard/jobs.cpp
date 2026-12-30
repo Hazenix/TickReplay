@@ -71,8 +71,13 @@ Jobs::Jobs(std::string binary, const std::string& registry)
                 data["source"] = "external_snapshot";
             } else {
                 check(type == "recording");
-                auto info = inspect_recording(path, true);
+                json::array segments;
+                auto info = inspect_recording(path, true, 0, 0, &segments);
+                data["status"] = info.at("status") == "unsealed" && !segments.empty()
+                    ? segments.back().at("status") : info.at("status");
+                data["segments"] = std::move(segments);
                 data["recording_gaps"] = info.at("recording_gaps");
+                data["recording_gap_reasons"] = info.at("recording_gap_reasons");
                 if (auto unknown = info.if_contains("unknown")) data["unknown"] = *unknown;
                 Book book;
                 bool usable = false, snapshot = false;
@@ -110,7 +115,10 @@ Jobs::Jobs(std::string binary, const std::string& registry)
             }
         } catch (const std::exception&) {
             // 单份无深度、未封存或损坏的数据不能阻断实时采集。
-            rejected.emplace_back(json::object{{"id", id}, {"type", type}});
+            json::object unavailable{{"id", id}, {"type", type}};
+            if (auto status = data.if_contains("status")) unavailable["status"] = *status;
+            if (auto segments = data.if_contains("segments")) unavailable["segments"] = std::move(*segments);
+            rejected.emplace_back(std::move(unavailable));
             continue;
         }
         datasets.emplace_back(std::move(data));

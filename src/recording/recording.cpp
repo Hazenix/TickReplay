@@ -667,7 +667,8 @@ struct Measurement {
 };
 } // namespace
 
-json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin, Number end) {
+json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin, Number end,
+                               json::array* segments) {
     Measurement usage{begin, end};
     Book book;
     Header header;
@@ -679,6 +680,13 @@ json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin
         if (begin) usage.observe(msg);
         verified = msg.record;
         if (book.valid) last_valid = msg.record;
+    };
+    auto describe = [&](const json::object& info, bool sealed) {
+        auto first = info.at("first").as_int64(), limit = info.at("verified").as_int64();
+        json::object segment{{"first", first}, {"last", info.at("last")},
+            {"status", info.at("status")}, {"available_to", nullptr}};
+        if (sealed && limit >= first) segment["available_to"] = limit;
+        segments->emplace_back(std::move(segment));
     };
     bool open_end = false;
     try {
@@ -705,6 +713,8 @@ json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin
             check_status(info, header, first);
             last = info.at("last").as_int64();
             auto limit = info.at("verified").as_int64();
+            // 录制中的进度只供诊断，封存之后才能将连续确认位置标为可回放。
+            if (segments) describe(info, sealed);
             // 启动只核查清单链和尾段原始帧，避免开机重放整天行情。
             if (tail_only && sealed && limit == last && fs::exists(file_for(dir, last + 1, ".bin"))) {
                 verified = last;
@@ -721,6 +731,16 @@ json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin
                     continue;
                 }
                 report["status"] = sealed ? "partial" : "unsealed";
+                // 等待某一段确认时，后续分段照常写入。只给目录展示其状态，不跨过缺口。
+                for (auto next = last + 1; segments; ) {
+                    auto pending = file_for(dir, next, ".json");
+                    if (!fs::exists(pending)) pending = file_for(dir, next, ".progress");
+                    if (!fs::exists(pending)) break;
+                    auto later = load_status(pending);
+                    check_status(later, header, next);
+                    describe(later, false);
+                    next = later.at("last").as_int64() + 1;
+                }
                 break;
             }
             first = last + 1;

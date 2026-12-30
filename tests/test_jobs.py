@@ -117,3 +117,44 @@ if __name__ == "__main__":
             control("pause", 400)
             assert len(request(port, "/api/jobs")["jobs"]) == 2
             assert request(port, "/api/live")["task_id"] == first["task_id"]
+
+    # 同一份目录可以同时包含可回放的封存段和待确认的新段。
+    import subprocess
+    import sys
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        catalog, _ = write_registry(root)
+        run("record", root / "partial", "--omit-market", "3", rows=seven)
+        files = json.loads(catalog.read_text())
+        for name in ("partial", "waiting", "writing"):
+            files.append(dict(files[0], id=name, path=name))
+        catalog.write_text(json.dumps(files))
+        with subprocess.Popen([sys.argv[1], "record", root / "waiting", "--segment-bytes", "1",
+                               "--wait-ms", "15000", "--omit-market", "3"], text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as waiting, \
+             subprocess.Popen([sys.argv[1], "record", root / "writing"], text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as writing:
+            for process in (writing, waiting):
+                process.stdin.write("\n".join(seven[:4]) + "\n")
+                process.stdin.flush()
+            for _ in range(200):
+                if (root / "waiting/4.progress").exists() and (root / "writing/1.progress").exists():
+                    break
+                time.sleep(.02)
+            with dashboard(root, "--datasets", catalog) as port:
+                state = request(port, "/api/jobs")
+                day, _, partial, pending = state["datasets"]
+                assert day["status"] == "complete"
+                assert partial["status"] == "partial" and partial["unknown"] == [3,7]
+                assert partial["segments"] == [dict(first=1, last=7, status="partial", available_to=2)]
+                assert pending["status"] == "waiting"
+                assert [part["status"] for part in pending["segments"]] == ["complete", "complete", "waiting", "waiting"]
+                assert pending["segments"][-1]["available_to"] is None
+                active, = state["rejected"]
+                assert active["id"] == "writing" and active["status"] == "writing"
+                assert active["segments"][0]["available_to"] is None
+                for entry in (pending, partial):
+                    assert entry["to"] == 1000
+                for entry in (pending, partial, active):
+                    request_body = {"mode":"replay", "dataset":entry["id"], "symbol":"BTCUSDT", "from":1000, "to":1001}
+                    post(port, "jobs", request_body, 400, **{"X-TickReplay-Session": state["session"]})
