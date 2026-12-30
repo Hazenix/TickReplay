@@ -2,6 +2,7 @@
 #include "app/service.hpp"
 #include "recording/recording.hpp"
 #include "replay/csv.hpp"
+#include "replay/fault.hpp"
 #include <openssl/rand.h>
 #include <algorithm>
 #include <csignal>
@@ -280,8 +281,7 @@ void Jobs::append_fault(const json::object& input, std::vector<std::string>& arg
     auto action = field(plan, "action"), recovery = field(plan, "recovery");
     auto seed = plan.at("seed").as_int64(), record = plan.at("record").as_int64();
     check(seed >= 0 && record > 0 && (recovery == "recorded" || recovery == "simulated"));
-    check(action == "drop" || action == "duplicate" || action == "reorder" || action == "delay" ||
-          action == "disconnect" || action == "late-snapshot" || action == "rate-limit" || action == "timeout");
+    check(is_fault_action(action));
     // 只查登记时扫描出的封存增量，HTTP 线程无需为用户输入重读整个目录。
     const auto& targets = deltas.at(field(input, "dataset"));
     auto target = std::lower_bound(targets.begin(), targets.end(), record,
