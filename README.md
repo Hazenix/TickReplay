@@ -2,7 +2,7 @@
 
 用 C++20 重建 L2 价位簿。采集、历史回放和故障实验使用同一个程序，各进程独立运行。默认使用合成输入。程序不需要交易凭据，不提供下单功能。
 
-已在 macOS 和隔离 Debian 虚拟机用合成输入验收。真实行情、云主机长跑和容量估算仍待核实数据许可及部署地点。可直接查看[分项验收](docs/验收记录.md)、[合成基准](docs/性能基准.md)和[单项优化对照](docs/优化实验.md)。
+已在 macOS 和隔离 Debian 虚拟机用合成输入验收。真实行情、云主机长跑和容量估算仍待核实数据许可及部署地点。可直接查看[分项验收](docs/验收记录.md)、[审查记录](docs/审查记录.md)、[合成基准](docs/性能基准.md)和[单项优化对照](docs/优化实验.md)。
 
 ## 本地构建
 
@@ -84,7 +84,7 @@ cat "$run/partial/1.json"
 build/tickreplay replay "$run/partial" | wc -l
 ```
 
-把 `--omit-market` 换为 `--omit-disk` 可模拟另一路确认缺失。两次录制需使用不同的新目录。合成命令支持 `--lag-market`、`--lag-disk` 和 `--lag-result`，数值表示积压条数。只读回放按段首记录号查找已发布的清单。活动段或等待确认的段即使存在二进制文件，也不对回放开放。每段从首条记录起满 5 分钟或满 128 MiB 即轮转，单条记录不会拆开。
+把 `--omit-market` 换为 `--omit-disk` 可模拟另一路确认缺失。两次录制需使用不同的新目录。合成命令支持 `--lag-market`、`--lag-disk` 和 `--lag-result`，数值表示积压条数。只读回放按段首记录号查找已发布的清单。活动段或等待确认的段即使存在二进制文件，也不对回放开放。部分封存的段只可播放已确认前缀。停录恢复后，`inspect` 的 `recording_gaps` 和 `recording_gap_reasons` 按顺序对应。回放、定位与导出中的 `recording_gap_reason` 区分行情过载和写盘故障。每段从首条记录起满 5 分钟或满 128 MiB 即轮转，单条记录不会拆开。
 
 ## 外部 L2 快照
 
@@ -109,7 +109,7 @@ build/tickreplay seek "$run/btc" 1001
 printf 'step\nstep\nstatus\nspeed full\nresume\n' | build/tickreplay play "$run/btc" --paused
 ```
 
-交互模式下还可逐行输入 `pause`、`speed 0.5` 或 `stop`。查询 1001 时应看到 `valid=false`、`gap_interval=[104,105]` 和 `next_valid_record=7`。第 7 条的盘口只在收到该条后可见。检查点不兼容或校验失败时回退到更早起点。
+交互模式下还可逐行输入 `pause`、`speed 0.5` 或 `stop`。查询 1001 时应看到 `valid=false`、`gap_interval=[104,105]` 和 `next_valid_record=7`。第 7 条的盘口只在收到该条后可见。检查点不兼容或校验失败时回退到更早起点。定位到两条记录之间时，`virtual_ms` 是定位目标，`receive_ms` 保留前一条的接收时刻。接着播放只等待剩余时间。
 
 ### 离线故障实验
 
