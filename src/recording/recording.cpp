@@ -385,7 +385,7 @@ void Recorder::finish() {
     publish(synced, true);
 }
 
-void read_recording(const fs::path& dir, const Visitor& visit) {
+void read_recording(const fs::path& dir, const Visitor& visit, Number begin) {
     auto header = initial_header(dir);
     for (Number first = 1; ; ) {
         auto link = file_for(dir, first, ".resume");
@@ -396,13 +396,15 @@ void read_recording(const fs::path& dir, const Visitor& visit) {
         auto verified = info.at("verified").as_int64();
         auto last = info.at("last").as_int64();
         check_status(info, header, first);
-        if (verified >= first) scan(dir, header, first, verified, visit, verified == last);
+        if (verified >= std::max(first, begin))
+            scan(dir, header, first, verified, visit, verified == last, nullptr, begin);
         if (verified < last && !fs::exists(file_for(dir, verified + 1, ".resume"))) break;
         first = verified + 1;
     }
 }
 
-json::object seek_recording(const fs::path& dir, Number target_ms) {
+json::object seek_recording(const fs::path& dir, Number target_ms, Book* restored) {
+    if (restored) *restored = Book{};
     auto header = initial_header(dir);
     struct Range { Number first, last; };
     std::vector<Range> ranges;
@@ -533,6 +535,7 @@ json::object seek_recording(const fs::path& dir, Number target_ms) {
             view["gap_interval"] = json::array{book.gaps.back().first, book.gaps.back().last};
         view["next_valid_record"] = next_valid;
     }
+    if (restored) *restored = std::move(book);
     return view;
 }
 

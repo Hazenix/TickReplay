@@ -28,7 +28,7 @@ struct Playback {
     const std::string task_id = std::to_string(::getpid()) + "-" +
         std::to_string(system_clock::now().time_since_epoch().count());
     double speed = 1;
-    bool paused = false;
+    bool paused = false, has_position = false;
     pollfd input{STDIN_FILENO, POLLIN, 0};
     std::string commands;
     Number record = 0, virtual_ms = 0;
@@ -91,14 +91,16 @@ struct Playback {
         }
     }
 
-    void deliver(json::object view, bool positioned) {
-        auto receive = view.at("receive_ms").as_int64();
-        if (!positioned) {
-            if (!record && paused) output(state());
-            wait_for_event(record && receive > virtual_ms ? receive - virtual_ms : 0);
+    void deliver(json::object view, Number at = -1) {
+        // 定位时事件可早于目标，首条之前还没有事件。等待下一条从目标时刻起算。
+        if (at < 0) {
+            at = view.at("receive_ms").as_int64();
+            if (!has_position && paused) output(state());
+            wait_for_event(has_position && at > virtual_ms ? at - virtual_ms : 0);
         }
+        has_position = true;
         record = view.at("record").as_int64();
-        virtual_ms = receive;
+        virtual_ms = at;
         output(state(), std::move(view));
     }
 };
@@ -129,12 +131,23 @@ int play_command(int argc, char** argv) {
         else throw std::invalid_argument("invalid play option");
     }
     if (from > to) throw std::invalid_argument("invalid playback range");
-    Number target = -1;
+    task.virtual_ms = from;
+    Number target = -1, begin = 1;
+    Book book;
+    auto restore = [&](Number time) {
+        auto position = seek_recording(argv[2], time, &book);
+        position.erase("known_bids");
+        position.erase("known_asks");
+        if (auto last = position.if_contains("last_verified")) position["record"] = *last;
+        begin = position.at("record").as_int64() + 1;
+        return position;
+    };
+    // 起点包含同一毫秒的所有记录，定位则已消费目标时刻的全部记录。
+    if (samples.empty() && from > 0) restore(from - 1);
     for (;;) {
-        Book book;
         auto accept = [&](json::object view) {
             auto time = view.at("receive_ms").as_int64();
-            if (time >= from && time > target) task.deliver(std::move(view), false);
+            if (time >= from && time > target) task.deliver(std::move(view));
         };
         try {
             if (!samples.empty()) {
@@ -147,23 +160,15 @@ int play_command(int argc, char** argv) {
                 }
             } else read_recording(argv[2], [&](const Header& header, const Message& msg) {
                 if (msg.receive_ms > to) throw EndRange{};
-                // 定位也从可信起点重建，跳过等待，不跳过预热和同步。
                 accept(recorded_view(book, header, msg));
-            });
+            }, begin);
         } catch (Seek request) {
             if (request.ms < from || request.ms > to) throw std::invalid_argument("seek out of range");
             task.paused = true;
             target = request.ms;
             json::object position;
             if (samples.empty()) {
-                // 定位与 CLI 使用相同检查点及缺口边界。恢复播放再重建完整状态。
-                position = seek_recording(argv[2], target);
-                position.erase("known_bids");
-                position.erase("known_asks");
-                if (auto last = position.if_contains("last_verified")) {
-                    position["record"] = *last;
-                    position["receive_ms"] = target;
-                }
+                position = restore(target);
             } else {
                 Number index = 0;
                 for (const auto& sample : samples) {
@@ -176,7 +181,7 @@ int play_command(int argc, char** argv) {
                 }
                 if (position.empty()) throw std::invalid_argument("expected snapshot sample time");
             }
-            task.deliver(std::move(position), true);
+            task.deliver(std::move(position), target);
             continue;
         } catch (Stopped&) {
             task.output("stopped");
