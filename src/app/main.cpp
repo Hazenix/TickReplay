@@ -1,3 +1,4 @@
+#include "recording/recording.hpp"
 #include "feed/decoder.hpp"
 #include "replay/csv.hpp"
 #include <iostream>
@@ -6,6 +7,8 @@ int main(int argc, char** argv) {
     using namespace tick;
     Number record = 0;
     try {
+        if (argc > 1 && (std::string_view(argv[1]) == "record" || std::string_view(argv[1]) == "replay"))
+            return record_command(argc, argv);
         if ((argc == 2 || argc == 3 || argc == 5) && std::string_view(argv[1]) == "book") {
             Instrument instrument;
             if (argc >= 3) instrument.symbol = argv[2];
