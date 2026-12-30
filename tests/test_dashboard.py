@@ -91,13 +91,23 @@ if __name__ == "__main__":
             assert "TickReplay" in content and "十档盘口" in content
 
     with TemporaryDirectory() as tmp, dashboard(Path(tmp), "--mock-outage", "disk_full", "7", "20") as port:
-        outage = None
+        first_outage = resumed = None
+        advanced = False
         for _ in range(90):
             current = request(port, "/api/live")["symbols"][0]
             if current["recording"] == "interrupted" and current["valid"]:
-                outage = current["record"]
-            if outage and current["recording"] == "recording":
-                break
+                if first_outage is None:
+                    first_outage = current
+                if current["record"] > first_outage["record"] and current["L"] > first_outage["L"]:
+                    advanced = True
+            # 写盘可能在同一条行情上恢复，单独等待恢复后的下一条有效增量。
+            elif first_outage and current["recording"] == "recording" and current["valid"]:
+                if resumed is None:
+                    resumed = current
+                if current["L"] > resumed["L"]:
+                    break
             time.sleep(.05)
-        assert outage and current["record"] > outage and current["valid"]
+        assert first_outage and advanced and resumed, (first_outage, advanced, resumed)
+        assert current["record"] > resumed["record"] > first_outage["record"] and current["valid"]
+        assert current["L"] > resumed["L"]
         assert current["recording"] == "recording" and current["recording_missing"] > 0

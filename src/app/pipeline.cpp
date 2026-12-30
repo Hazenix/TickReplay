@@ -99,12 +99,15 @@ json::object Lane::view() {
     }
     json::object out = saved ? *saved : json::object{{"symbol", header.instrument.symbol},
         {"batch", header.batch}, {"source", header.source}, {"valid", false}, {"reason", "starting"}};
-    // 断线或队列已满时立即撤销旧视图，不能等行情线程出队。
+    // 终端与健康接口先撤销陈旧报价，即使行情线程还在处理断线前的记录。
+    // 回放按原始输入顺序到达断线记录时才失效，不能将此处的覆盖状态写回历史。
     if (!invalid_reason.empty()) {
         out["valid"] = false;
         out["reason"] = invalid_reason;
         out["bids"] = json::array{};
         out["asks"] = json::array{};
+        out["bid_coverage"] = "missing";
+        out["ask_coverage"] = "missing";
         add_features(out, nullptr);
     }
     out["market_queue"] = market.size();
