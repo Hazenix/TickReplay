@@ -1,6 +1,7 @@
 """示例使用回环源，命令结束后可以逐标的独立回放。"""
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -30,3 +31,12 @@ with TemporaryDirectory() as directory:
                                       "--recovery", "simulated"])
     summary = json.loads(output.splitlines()[-1])
     assert summary["receiver_gap_record"] == 4 and summary["injected_loss"] == 3, summary
+
+# 只中断启动器，仍要等采集进程完成封存。
+with TemporaryDirectory() as directory:
+    with subprocess.Popen([sys.executable, "-B", demo, sys.argv[1], directory, "--duration-ms", "8000"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        assert process.stdout.readline()
+        process.send_signal(signal.SIGINT)
+        _, log = process.communicate(timeout=10)
+        assert process.returncode == 0 and b'"event":"shutdown"' in log, log
