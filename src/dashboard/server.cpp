@@ -1,4 +1,5 @@
 #include "dashboard/server.hpp"
+#include "dashboard/jobs.hpp"
 #include "app/pipeline.hpp"
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -39,6 +40,7 @@ struct Dashboard::Server {
     net::io_context io;
     tcp::acceptor acceptor;
     const std::vector<Lane*>& lanes;
+    Jobs jobs;
     Number revision = 0;
     size_t clients = 0;
     struct Sample {
@@ -49,8 +51,8 @@ struct Dashboard::Server {
     std::vector<Sample> samples;
     std::thread thread;
 
-    Server(unsigned short port, const std::vector<Lane*>& lanes)
-        : acceptor(io, {net::ip::address_v4::loopback(), port}), lanes(lanes), samples(lanes.size()) {}
+    Server(unsigned short port, const std::vector<Lane*>& lanes, const std::string& binary, const std::string& registry)
+        : acceptor(io, {net::ip::address_v4::loopback(), port}), lanes(lanes), jobs(binary, registry), samples(lanes.size()) {}
 
     json::object snapshot() {
         auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
@@ -91,14 +93,31 @@ struct Dashboard::Server {
         return view;
     }
 
-    net::awaitable<void> events(beast::tcp_stream& stream) {
+    net::awaitable<void> poll() {
+        net::steady_timer timer(io);
+        for (;;) {
+            timer.expires_after(15ms);
+            co_await timer.async_wait(use_awaitable);
+            jobs.poll();
+        }
+    }
+
+    net::awaitable<void> events(beast::tcp_stream& stream, std::string id) {
         const std::string header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                                    "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
         co_await net::async_write(stream, net::buffer(header), use_awaitable);
         net::steady_timer timer(io);
         for (;;) {
             // 每个客户端只保留当前一帧，写完才获取新的完整视图。
-            auto frame = "data: " + json::serialize(snapshot()) + "\n\n";
+            json::object state;
+            if (id.empty()) state = snapshot();
+            else {
+                auto job = jobs.find(id);
+                if (!job) co_return;
+                state = *job;
+                state["revision"] = ++revision;
+            }
+            auto frame = "data: " + json::serialize(state) + "\n\n";
             stream.expires_after(2s);
             co_await net::async_write(stream, net::buffer(frame), use_awaitable);
             timer.expires_after(250ms);
@@ -131,8 +150,27 @@ struct Dashboard::Server {
             response.set("Content-Security-Policy", "default-src 'none'; connect-src 'self'; "
                          "style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'");
             response.body() = page;
+        } else if (request.method() == http::verb::get && path == "/api/jobs") {
+            response.body() = json::serialize(jobs.list());
+        } else if (request.method() == http::verb::post && (path == "/api/jobs" || path == "/api/control")) {
+            if (request[http::field::origin] != "http://" + std::string(host) ||
+                request["X-TickReplay-Session"] != jobs.token || request[http::field::content_type] != "application/json") {
+                response.result(http::status::forbidden);
+                response.body() = R"({"error":"invalid origin or session"})";
+            } else try {
+                auto input = json::parse(request.body());
+                response.body() = json::serialize(path == "/api/jobs" ? jobs.create(input.as_object())
+                                                                       : jobs.control(input.as_object()));
+            } catch (const std::exception&) {
+                response.result(http::status::bad_request);
+                response.body() = R"({"error":"invalid offline request or inactive task"})";
+            }
         } else if (request.method() == http::verb::get && path == "/events") {
-            co_await events(stream);
+            co_await events(stream, {});
+            co_return;
+        } else if (request.method() == http::verb::get && path.starts_with("/events?task_id=") &&
+                   jobs.find(std::string(path.substr(16)))) {
+            co_await events(stream, std::string(path.substr(16)));
             co_return;
         } else {
             response.result(http::status::not_found);
@@ -153,9 +191,10 @@ struct Dashboard::Server {
     }
 };
 
-Dashboard::Dashboard(unsigned short port, const std::vector<Lane*>& lanes) {
+Dashboard::Dashboard(unsigned short port, const std::vector<Lane*>& lanes, const std::string& binary, const std::string& registry) {
     if (!port) return;
-    server = std::make_unique<Server>(port, lanes);
+    server = std::make_unique<Server>(port, lanes, binary, registry);
+    if (!registry.empty()) net::co_spawn(server->io, server->poll(), net::detached);
     net::co_spawn(server->io, server->listen(), net::detached);
     server->thread = std::thread([this] { server->io.run(); });
 }

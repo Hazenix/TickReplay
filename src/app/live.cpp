@@ -205,6 +205,7 @@ int live_command(int argc, char** argv) {
                                     "Confirm user and server regions, data use and retention before real access.");
     Number duration_ms = 0;
     bool all = false;
+    std::string registry;
     unsigned short web_port = 0;
     LaneLimits limits;
     net::io_context io;
@@ -226,6 +227,10 @@ int live_command(int argc, char** argv) {
             return value;
         };
         if (key == "--all") all = true;
+        else if (key == "--datasets") {
+            if (++i == argc || !registry.empty()) throw std::invalid_argument("expected one dataset registry");
+            registry = argv[i];
+        }
         else if (key == "--web") web_port = positive(65535);
         else if (key == "--duration-ms") duration_ms = positive(604800000);
         else if (mock && key == "--mock-fast") transport.fast = true;
@@ -274,7 +279,7 @@ int live_command(int argc, char** argv) {
     signals.async_wait([&](auto, int) { stop(); });
     net::steady_timer duration(io, milliseconds(duration_ms));
     if (duration_ms) duration.async_wait([&](auto) { stop(); });
-    Dashboard dashboard(web_port, lanes);
+    Dashboard dashboard(web_port, lanes, argv[0], registry);
     run_workers(lanes, [&] {
         io.run();
         stop();
