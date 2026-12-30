@@ -18,30 +18,59 @@ def side(price, direction, seq):
             for level in range(18)]
 
 
+def snapshot(symbol):
+    price = anchors[symbol]
+    return dict(lastUpdateId=100, bids=side(price, -1, 0), asks=side(price + 1, 1, 0))
+
+
+def updates(symbol):
+    price = previous = anchors[symbol]
+    sequence = 0
+    while True:
+        best = price - int(2 + 2 * math.sin(sequence * .17))
+        removed = [[str(p), "0"] for p in range(best + 1, previous + 1)]
+        yield dict(e="depthUpdate", s=symbol, E=1_700_000_000_000 + sequence * 1000,
+                   U=100 if not sequence else sequence + 101, u=sequence + 101,
+                   b=removed + side(best, -1, sequence), a=side(price + 1, 1, sequence + 5))
+        previous = best
+        sequence += 1
+
+
 class SyntheticFeed(Feed):
     def snapshot(self, symbol):
-        price = anchors[symbol]
-        self.send_json({"lastUpdateId": 100, "bids": side(price, -1, 0), "asks": side(price + 1, 1, 0)})
+        self.send_json(snapshot(symbol))
 
     def stream(self, symbol):
-        price = anchors[symbol]
-        sequence = 0
-        previous = price
         try:
-            while True:
-                best = price - int(2 + 2 * math.sin(sequence * .17))
-                updates = [[str(p), "0"] for p in range(best + 1, previous + 1)]
-                body = dict(e="depthUpdate", s=symbol, E=1_700_000_000_000 + sequence * 1000,
-                            U=100 if not sequence else sequence + 101, u=sequence + 101,
-                            b=updates + side(best, -1, sequence), a=side(price + 1, 1, sequence + 5))
+            for body in updates(symbol):
                 self.wfile.write(frame(json.dumps(body).encode()))
-                previous = best
-                sequence += 1
                 time.sleep(.1)
         except OSError:
             return
 
 
+def register_examples(binary, root):
+    from itertools import islice
+    examples = Path(__file__).resolve().parent
+    symbol = "ETHUSDT"
+    rows = [f"{body['E']}\t1\t1\tdelta\t{json.dumps(body)}\n" for body in islice(updates(symbol), 61)]
+    rows.insert(1, f"1700000000000\t1\t1\tsnapshot\t{json.dumps(snapshot(symbol))}\n")
+    subprocess.run([binary, "record", root / "eth", symbol, "1", "0.001"],
+                   text=True, input="".join(rows), stdout=subprocess.DEVNULL, check=True)
+    subprocess.run([binary, "record", root / "btc"], input=(examples / "seven.tsv").read_bytes(),
+                   stdout=subprocess.DEVNULL, check=True)
+    registry = root / "datasets.json"
+    registry.write_text(json.dumps([
+        dict(id="btc-gap", type="recording", symbol="BTCUSDT", path=str(root / "btc")),
+        dict(id="eth-minute", type="recording", symbol=symbol, path=str(root / "eth")),
+        dict(id="eth-csv", type="csv", symbol=symbol, path=str(examples / "snapshots.csv"),
+             market="spot", tick="0.5", step="0.01")]))
+    return registry
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as tmp, Exchange(Path(tmp), SyntheticFeed) as exchange:
-        raise SystemExit(subprocess.call([sys.argv[1], "live", sys.argv[2], *exchange.options, *sys.argv[3:]]))
+        options = sys.argv[3:]
+        if "--web" in options and "--datasets" not in options:
+            options.extend(["--datasets", register_examples(sys.argv[1], Path(tmp))])
+        raise SystemExit(subprocess.call([sys.argv[1], "live", sys.argv[2], *exchange.options, *options]))

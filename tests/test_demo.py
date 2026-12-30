@@ -16,3 +16,17 @@ with TemporaryDirectory() as directory:
         assert len(books) >= 2 and books[-1]["L"] > books[0]["L"], symbol
         assert all(view["symbol"] == symbol and view["source"] == "mock"
                    and len(view["bids"]) == len(view["asks"]) == 10 for view in books)
+
+# 看板演示使用临时录制和 CSV，不需要先准备真实数据。
+sys.path.insert(0, str(demo.parent))
+from demo import register_examples
+
+with TemporaryDirectory() as directory:
+    registry = register_examples(sys.argv[1], Path(directory))
+    btc, eth, points = json.loads(registry.read_text())
+    assert Path(points["path"]).is_file()
+    assert len(subprocess.check_output([sys.argv[1], "replay", btc["path"]]).splitlines()) == 7
+    output = subprocess.check_output([sys.argv[1], "fault", eth["path"], "ETHUSDT", "drop", "3",
+                                      "--recovery", "simulated"])
+    summary = json.loads(output.splitlines()[-1])
+    assert summary["receiver_gap_record"] == 4 and summary["injected_loss"] == 3, summary

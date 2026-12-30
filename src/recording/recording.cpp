@@ -568,13 +568,100 @@ void rebuild_index(const fs::path& dir) {
     }
 }
 
-json::object inspect_recording(const fs::path& dir, bool tail_only) {
+namespace {
+// 字节统计按接收编号闭区间切分，分段头和清单归入该段第一条记录。
+struct Measurement {
+    Number first, last;
+    Number records = 0, deltas = 0, rotations = 0, disconnects = 0;
+    Number from_ms = 0, to_ms = 0, first_depth = 0, last_depth = 0, max_depth_interval = 0;
+    Number raw = 0, snapshots = 0, binary = 0, manifests = 0, checkpoints = 0;
+    std::string error;
+
+    void observe(const Message& msg) {
+        if (msg.record < first || msg.record > last) return;
+        if (!records) from_ms = msg.receive_ms;
+        if (msg.receive_ms < to_ms) error = "receive clock moved backwards";
+        ++records;
+        to_ms = msg.receive_ms;
+        if (msg.type == "delta") {
+            if (!deltas) first_depth = msg.receive_ms;
+            else if (error.empty()) max_depth_interval = std::max(max_depth_interval, msg.receive_ms - last_depth);
+            ++deltas;
+            last_depth = msg.receive_ms;
+        }
+        if (msg.type == "disconnect") {
+            if (msg.raw == "planned_rotation") ++rotations;
+            else ++disconnects;
+        }
+        (msg.type == "snapshot" ? snapshots : raw) += msg.raw.size();
+    }
+
+    void segment(const fs::path& dir, const json::object& info, Number start, Number end) {
+        if (start > last || end < first || !error.empty()) return;
+        try {
+            require(info.at("status") == "complete" && info.at("verified") == end,
+                    "measurement requires sealed segments");
+            auto index = read_index(dir, start, end);
+            require(info.at("index_crc32c") == crc(index), "index CRC32C mismatch");
+            auto offset = [&](Number record) {
+                std::string_view entry(index);
+                entry.remove_prefix((record - start) * entry_bytes + 2 * sizeof(Number));
+                return take<Number>(entry);
+            };
+            auto size = Number(fs::file_size(file_for(dir, start, ".bin")));
+            auto start_offset = first > start ? offset(first) : 0;
+            auto stop = last < end ? offset(last + 1) : size;
+            require(0 <= start_offset && start_offset < stop && stop <= size, "invalid segment offsets");
+            binary += stop - start_offset;
+            if (start >= first) {
+                manifests += fs::file_size(file_for(dir, start, ".json"));
+                auto progress = file_for(dir, start, ".progress");
+                if (fs::exists(progress)) manifests += fs::file_size(progress);
+            }
+            for (const auto& entry : info.at("checkpoints").as_array()) {
+                const auto& pair = entry.as_array();
+                auto record = pair.at(0).as_int64();
+                require(record >= start && record <= end, "checkpoint outside segment");
+                if (record < first || record > last) continue;
+                auto path = file_for(dir, record, ".cp");
+                auto size = fs::file_size(path);
+                require(size <= max_frame, "checkpoint too large");
+                std::string bytes(size, '\0');
+                std::ifstream file(path, std::ios::binary);
+                require(file.read(bytes.data(), size) && pair.at(1) == crc(bytes), "checkpoint CRC32C mismatch");
+                checkpoints += size;
+            }
+        } catch (const std::exception& failure) {
+            // 侧文件损坏时禁止估算，不改变原始记录核查结论。
+            error = failure.what();
+        }
+    }
+
+    void append(json::object& report, const Header& header) const {
+        if (!error.empty() || records != last - first + 1 || report.at("status") == "damaged") {
+            report["measurement_error"] = error.empty() ? "range incomplete or damaged" : error;
+            return;
+        }
+        json::object sizes{{"raw", raw}, {"snapshots", snapshots}, {"record_headers", binary - raw - snapshots},
+                           {"checkpoints", checkpoints}, {"index", records * entry_bytes}, {"manifests", manifests}};
+        report["measurement"] = json::object{{"batch", header.batch}, {"symbol", header.instrument.symbol},
+            {"source", header.source}, {"first", first}, {"last", last}, {"from_ms", from_ms}, {"to_ms", to_ms},
+            {"first_depth_ms", first_depth}, {"last_depth_ms", last_depth}, {"max_depth_interval_ms", max_depth_interval},
+            {"records", records}, {"deltas", deltas}, {"planned_rotations", rotations},
+            {"unplanned_disconnects", disconnects}, {"bytes", std::move(sizes)}};
+    }
+};
+} // namespace
+
+json::object inspect_recording(const fs::path& dir, bool tail_only, Number begin, Number end) {
+    Measurement usage{begin, end};
     Book book;
     Header header;
     Number verified = 0, last = 0, last_valid = 0;
     json::object report{{"status", "complete"}, {"recording_gaps", json::array{}}};
     auto observe = [&](const Header& meta, const Message& msg) {
         if (!tail_only) process(book, meta.instrument, msg);
+        if (begin) usage.observe(msg);
         verified = msg.record;
         if (book.valid) last_valid = msg.record;
     };
@@ -609,6 +696,7 @@ json::object inspect_recording(const fs::path& dir, bool tail_only) {
                 continue;
             }
             if (tail_only) report["checked_from"] = first;
+            if (begin) usage.segment(dir, info, first, last);
             if (limit >= first)
                 scan(dir, header, first, limit, observe, sealed && limit == last);
             if (!sealed || limit < last) {
@@ -636,6 +724,7 @@ json::object inspect_recording(const fs::path& dir, bool tail_only) {
         if (!open_end && last > verified) unknown[1] = last;
         report["unknown"] = std::move(unknown);
     }
+    if (begin) usage.append(report, header);
     return report;
 }
 

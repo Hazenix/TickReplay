@@ -88,3 +88,9 @@ for mode in ('disabled', 'unknown', 'mock'):
     preflight = subprocess.run(['/bin/sh', launcher], env={'TICKREPLAY_MODE': mode},
                                capture_output=True, text=True, timeout=2)
     assert preflight.returncode == 78 and json.loads(preflight.stderr)['event'] == 'preflight_failed', preflight
+
+with tempfile.TemporaryDirectory() as name:
+    unavailable = subprocess.run(['/bin/sh', launcher], env={'TICKREPLAY_MODE': 'mock',
+                                 'TICKREPLAY_DATASETS': str(Path(name) / 'missing.json')},
+                                 capture_output=True, text=True, timeout=2)
+    assert unavailable.returncode == 78 and json.loads(unavailable.stderr)['reason'] == 'unreadable dataset registry'
