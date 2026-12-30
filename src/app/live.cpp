@@ -36,7 +36,8 @@ struct Live {
     Transport& transport;
     Lane lane;
     Number sequence = 0, connection = 1, round = 1;
-    bool requesting = false;
+    bool requesting = false, refreshing = false;
+    steady_clock::time_point next_refresh{};
     std::string failure;
     std::mt19937 random{std::random_device{}()};
     unsigned attempts = 0;
@@ -44,8 +45,8 @@ struct Live {
 
     Live(Transport& transport, const std::filesystem::path& root, Header header, LaneLimits limits)
         : transport(transport), lane(root, std::move(header), limits) {
-        lane.sync = [this](Number source, Number target, bool valid, bool need_snapshot) {
-            net::post(this->transport.io, [this, source, target, valid, need_snapshot] {
+        lane.sync = [this](Number source, Number target, bool valid, DepthRequest goal) {
+            net::post(this->transport.io, [this, source, target, valid, goal] {
                 if (source != connection || target < round) return;
                 if (target > round) requesting = false;
                 round = target;
@@ -53,10 +54,10 @@ struct Live {
                     attempts = 0;
                     failure.clear();
                 }
-                if (need_snapshot && !requesting) {
+                if (goal == DepthRequest::initial && !requesting) {
                     requesting = true;
                     run(synchronize(connection, round));
-                }
+                } else if (goal == DepthRequest::refresh) try_refresh();
             });
         };
     }
@@ -138,21 +139,52 @@ struct Live {
         }
     }
 
-    net::awaitable<std::string> request(Number origin, std::string path, bool snapshot) {
-        while (origin == connection) {
+    std::string depth_path() const {
+        return "/api/v3/depth?symbol=" + lane.header.instrument.symbol + "&limit=1000";
+    }
+
+    void try_refresh() {
+        // 网络线程独占共享额度。存在待同步请求时直接让出，不积压过期的补深任务。
+        auto now = steady_clock::now();
+        if (requesting || refreshing || transport.pending_snapshots || now < next_refresh ||
+            now < transport.next_snapshot || now < transport.blocked_until) return;
+        transport.reserve_snapshot(now);
+        next_refresh = now + (transport.fast ? 1s : 30s);
+        refreshing = true;
+        run(refresh_depth(connection, round));
+    }
+
+    net::awaitable<void> refresh_depth(Number origin, Number requested) {
+        std::string snapshot;
+        try {
+            snapshot = co_await transport.get(depth_path());
+        } catch (const std::exception& error) {
+            if (transport.denied) throw;
+            // 可选请求失败不触发重连或立即重试，429 仍冻结全局额度。
+            lane.event("refresh_failed", sequence, {{"reason", error.what()}});
+            receive("control", error.what(), requested, origin);
+            refreshing = false;
+            co_return;
+        }
+        receive("snapshot", std::move(snapshot), requested, origin);
+        refreshing = false;
+    }
+
+    net::awaitable<std::string> request(Number origin, std::string path, Number requested = 0) {
+        while (origin == connection && (!requested || requested == round)) {
             auto now = steady_clock::now();
             auto allowed = transport.blocked_until;
-            if (snapshot) allowed = std::max(allowed, transport.next_snapshot);
+            if (requested) allowed = std::max(allowed, transport.next_snapshot);
             if (allowed > now) {
                 co_await sleep(ceil<milliseconds>(allowed - now));
                 continue;
             }
-            if (snapshot) transport.next_snapshot = now + (transport.fast ? 50ms : 1s);
+            if (requested) transport.reserve_snapshot(now);
             try {
                 co_return co_await transport.get(path);
             } catch (const std::exception& exception) {
                 if (transport.denied) throw;
-                if (origin != connection) break;
+                if (origin != connection || (requested && requested != round)) break;
                 failure = exception.what();
                 lane.event("request_failed", sequence, {{"reason", failure}, {"endpoint", path}});
                 receive("control", failure);
@@ -165,7 +197,7 @@ struct Live {
     net::awaitable<void> synchronize(Number origin, Number requested) {
         auto& symbol = lane.header.instrument.symbol;
         if (!lane.ready) {
-            auto metadata = co_await request(origin, "/api/v3/exchangeInfo?symbol=" + symbol, false);
+            auto metadata = co_await request(origin, "/api/v3/exchangeInfo?symbol=" + symbol);
             if (origin != connection) {
                 if (!metadata.empty()) receive("control", std::move(metadata), 1, origin);
                 co_return;
@@ -177,9 +209,12 @@ struct Live {
             lane.ready = true;
             receive("control", std::move(metadata));
         } else {
-            auto snapshot = co_await request(origin, "/api/v3/depth?symbol=" + symbol + "&limit=1000", true);
-            if (origin == connection || !snapshot.empty())
-                receive("snapshot", std::move(snapshot), requested, origin);
+            ++transport.pending_snapshots;
+            auto snapshot = co_await request(origin, depth_path(), requested);
+            --transport.pending_snapshots;
+            bool current = origin == connection && requested == round;
+            if (current) next_refresh = steady_clock::now() + (transport.fast ? 500ms : 5s);
+            if (current || !snapshot.empty()) receive("snapshot", std::move(snapshot), requested, origin);
         }
         if (origin == connection && requested == round) requesting = false;
     }

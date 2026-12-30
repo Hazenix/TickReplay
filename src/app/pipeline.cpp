@@ -165,9 +165,15 @@ bool Lane::process_batch(bool draining) {
             interrupt("result_queue_full", message->record, message->receive_ms);
 
         bool need = current.at("disposition") == "waiting_snapshot" || current.at("disposition") == "old_snapshot";
-        if ((need && !waiting) || current.at("disposition") == "old_snapshot" ||
+        // 补深仅由继续推进的增量触发。静默、重复包或快照响应本身都不能形成取快照循环。
+        bool refresh = message->type == "delta" && current.at("disposition") == "applied" &&
+            message->mono_ms >= next_depth_check &&
+            (current.at("bid_coverage") != "full" || current.at("ask_coverage") != "full");
+        if (refresh) next_depth_check = message->mono_ms + 100;
+        if (refresh || (need && !waiting) || current.at("disposition") == "old_snapshot" ||
             book.valid != was_valid || previous_round != book.sync_round)
-            sync(book.connection, book.sync_round, book.valid, need);
+            sync(book.connection, book.sync_round, book.valid, need ? DepthRequest::initial :
+                 refresh ? DepthRequest::refresh : DepthRequest::none);
         waiting = need;
         if (message->type == "disconnect" && invalid < 0) invalid = message->mono_ms;
         if (message->type == "connect") {

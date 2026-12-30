@@ -16,6 +16,8 @@ struct LaneLimits {
     std::string failure;
 };
 
+enum class DepthRequest { none, initial, refresh };
+
 struct Lane {
     using Clock = std::chrono::steady_clock;
     Header header;
@@ -27,7 +29,7 @@ struct Lane {
     std::atomic<Number> received{0}, market_drops{0}, disk_drops{0}, verified{0};
     std::atomic<size_t> market_peak{0}, disk_peak{0};
     std::atomic<Number> attempted{0};
-    std::function<void(Number, Number, bool, bool)> sync;
+    std::function<void(Number, Number, bool, DepthRequest)> sync;
 
     Lane(std::filesystem::path root, Header metadata, LaneLimits limits);
     Number elapsed_us() const;
@@ -41,7 +43,7 @@ struct Lane {
     Book book;
     CheckpointTimer checkpoints;
     Number last_valid_ms = 0, invalid = -1, subscribed = 0, snapshot = 0, attempt = 0;
-    Number next_market = 0, resumed_event_ms = -1;
+    Number next_market = 0, resumed_event_ms = -1, next_depth_check = 0;
     bool waiting = false;
     std::deque<Number> processing_times;
     boost::json::value last_recovery;

@@ -56,6 +56,13 @@ struct Book {
 
 private:
     friend class CheckpointTimer;
+    struct Refresh {
+        Number last;
+        decltype(Book::bids) bids;
+        decltype(Book::asks) asks;
+    };
+    std::optional<Refresh> refresh;
+    void extend_depth(const Batch& delta);
     bool loaded = false;
     Number cursor = 0;
     std::vector<Batch> pending;
