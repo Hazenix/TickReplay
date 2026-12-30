@@ -1,12 +1,14 @@
 cmake_minimum_required(VERSION 3.20)
 project(TickReplay LANGUAGES CXX)
 
+find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
 find_package(Boost 1.75 CONFIG REQUIRED COMPONENTS json)
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS src/*.cpp)
 add_executable(tickreplay ${sources})
 target_compile_features(tickreplay PRIVATE cxx_std_20)
 target_include_directories(tickreplay PRIVATE src)
-target_link_libraries(tickreplay PRIVATE Boost::json)
+target_link_libraries(tickreplay PRIVATE Boost::json OpenSSL::SSL Threads::Threads)
 
 include(CTest)
 if(BUILD_TESTING)
