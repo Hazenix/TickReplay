@@ -1,3 +1,4 @@
+#include "recording/checkpoint.hpp"
 #include "recording/queue.hpp"
 #include "recording/recording.hpp"
 #include <chrono>
@@ -11,7 +12,9 @@ int record_command(int argc, char** argv) {
     using namespace std::chrono;
     Book book;
     auto publish = [&](const Header& header, const Message& msg) {
-        std::cout << boost::json::serialize(recorded_view(book, header, msg)) << std::endl;
+        auto view = recorded_view(book, header, msg);
+        std::cout << boost::json::serialize(view) << std::endl;
+        return view;
     };
     if (std::string_view(argv[1]) == "replay") {
         if (argc != 3) throw std::invalid_argument("usage: replay DIR");
@@ -49,7 +52,8 @@ int record_command(int argc, char** argv) {
     auto start = steady_clock::now();
     auto now = [&] { return duration_cast<milliseconds>(steady_clock::now() - start).count(); };
     MessageQueue market, disk;
-    std::deque<Number> results;
+    CheckpointTimer timer;
+    std::deque<std::pair<Number, std::string>> results;
     auto drain = [&] {
         while (disk.size() > disk_lag) {
             auto msg = disk.pop();
@@ -57,12 +61,12 @@ int record_command(int argc, char** argv) {
         }
         while (market.size() > market_lag) {
             auto msg = market.pop();
-            publish(header, *msg);
+            auto view = publish(header, *msg);
             if (msg->record != omit_market && results.size() < result_limit)
-                results.push_back(msg->record);
+                results.emplace_back(msg->record, timer.capture(book, view));
         }
         while (results.size() > result_lag) {
-            recorder.confirm(results.front());
+            recorder.confirm(results.front().first, std::move(results.front().second));
             results.pop_front();
         }
     };

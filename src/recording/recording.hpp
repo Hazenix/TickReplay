@@ -24,7 +24,7 @@ public:
     Recorder(std::filesystem::path dir, Instrument instrument, std::string batch, std::string source,
              SegmentLimits limits = {});
     void append(const Message&, bool acknowledge_write = true);
-    void confirm(Number record);
+    void confirm(Number record, std::string checkpoint = {});
     void poll(Number mono_ms);
     void finish();
     Number verified() const { return std::min(durable, processed); }
@@ -38,6 +38,7 @@ private:
         Number first, last, time_ms;
     };
     std::deque<Segment> waiting;
+    std::map<Number, std::string> checkpoints;
     Number first = 0, last = 0, started = 0, synced = 0;
     Number written = 0, durable = 0, processed = 0;
 
@@ -47,6 +48,7 @@ private:
 };
 
 using Visitor = std::function<void(const Header&, const Message&)>;
+boost::json::object seek_recording(const std::filesystem::path& dir, Number target_ms);
 void rebuild_index(const std::filesystem::path& dir);
 boost::json::object inspect_recording(const std::filesystem::path& dir);
 void read_recording(const std::filesystem::path& dir, const Visitor&);
