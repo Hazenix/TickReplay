@@ -14,6 +14,7 @@ struct Instrument {
 struct Message {
     Number record, receive_ms, connection, round;
     std::string type, raw;
+    Number mono_ms = 0;
 };
 
 Number units(std::string_view text, std::string_view increment);
