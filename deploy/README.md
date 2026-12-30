@@ -10,7 +10,9 @@ sudo systemd-analyze verify /etc/systemd/system/tickreplay.service
 sudo systemctl daemon-reload
 ```
 
-本机协议验收使用 `TICKREPLAY_MODE=mock`，指定 `TICKREPLAY_MOCK_PORT` 和 `TICKREPLAY_MOCK_CA`。模拟源须监听回环地址，证书包含 `localhost`。将公开证书放在动态用户可读的路径，例如 `/run/tickmock/ca.pem`。服务独享临时目录，不能读取宿主的 `/tmp`。私钥留在模拟源。
+本机协议验收使用 `TICKREPLAY_MODE=mock`，指定 `TICKREPLAY_MOCK_PORT` 和 `TICKREPLAY_MOCK_CA`。模拟源须监听回环地址，证书包含 `localhost`。将公开证书放在动态用户可读的路径，例如 `/run/tickmock/ca.pem`。服务独享临时目录，不能读取宿主的 `/tmp` 或 `/var/tmp`。私钥留在模拟源。
+
+需要在看板控制离线回放时，将 `TICKREPLAY_DATASETS` 指向动态用户可读的[登记表](../README.md#登记自己的离线材料)。可把静态只读样本和登记表放在受控的 `/etc/tickreplay/` 下。父目录也需要可遍历。不要把私人数据改为全局可读。未指定登记表时仍能采集。服务看不到主机临时目录，路径不可读时会报 `unreadable dataset registry` 并以 `78/CONFIG` 退出。
 
 只有核实使用者与服务器地区、公开数据接收、留存、衍生计算和展示权限后，才可设置 `TICKREPLAY_MODE=authorized-binance`。启动器将检查 Debian 系统 CA 与时钟同步状态，并对两个公开行情域名做 DNS 预检。无需交易凭证。真实源的导出须另行核对授权。
 
