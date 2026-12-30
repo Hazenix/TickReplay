@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf '{"event":"preflight_failed","reason":"%s"}\n' "$1" >&2
+    exit 78
+}
+
+case "${TICKREPLAY_MODE:-disabled}" in
+    mock)
+        [ -n "${TICKREPLAY_MOCK_PORT:-}" ] || fail "missing mock port"
+        [ -r "${TICKREPLAY_MOCK_CA:-}" ] || fail "missing mock CA"
+        openssl x509 -in "$TICKREPLAY_MOCK_CA" -noout -checkend 0 >/dev/null || fail "invalid mock CA"
+        set -- --mock "$TICKREPLAY_MOCK_PORT" "$TICKREPLAY_MOCK_CA"
+        ;;
+    authorized-binance)
+        [ -r /etc/ssl/certs/ca-certificates.crt ] || fail "missing system CA"
+        [ "$(timedatectl show -p NTPSynchronized --value)" = yes ] || fail "clock not synchronized"
+        for host in data-stream.binance.vision data-api.binance.vision; do
+            # 暂时无网络时由接收线程退避重连，避免 systemd 反复拉起。
+            getent ahosts "$host" >/dev/null ||
+                printf '{"event":"dns_unavailable","host":"%s"}\n' "$host" >&2
+        done
+        set -- --authorized-binance
+        ;;
+    *) fail "source disabled or unknown" ;;
+esac
+[ "$(id -u)" -ne 0 ] || fail "non-root account required"
+[ -w "${STATE_DIRECTORY:-}" ] || fail "state directory not writable"
+exec /usr/local/bin/tickreplay live "$STATE_DIRECTORY/capture" "$@" --all --web 8080

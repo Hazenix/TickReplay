@@ -568,13 +568,13 @@ void rebuild_index(const fs::path& dir) {
     }
 }
 
-json::object inspect_recording(const fs::path& dir) {
+json::object inspect_recording(const fs::path& dir, bool tail_only) {
     Book book;
     Header header;
     Number verified = 0, last = 0, last_valid = 0;
     json::object report{{"status", "complete"}, {"recording_gaps", json::array{}}};
     auto observe = [&](const Header& meta, const Message& msg) {
-        process(book, meta.instrument, msg);
+        if (!tail_only) process(book, meta.instrument, msg);
         verified = msg.record;
         if (book.valid) last_valid = msg.record;
     };
@@ -602,6 +602,13 @@ json::object inspect_recording(const fs::path& dir) {
             check_status(info, header, first);
             last = info.at("last").as_int64();
             auto limit = info.at("verified").as_int64();
+            // 启动只核查清单链和尾段原始帧，避免开机重放整天行情。
+            if (tail_only && sealed && limit == last && fs::exists(file_for(dir, last + 1, ".bin"))) {
+                verified = last;
+                first = last + 1;
+                continue;
+            }
+            if (tail_only) report["checked_from"] = first;
             if (limit >= first)
                 scan(dir, header, first, limit, observe, sealed && limit == last);
             if (!sealed || limit < last) {
@@ -620,8 +627,10 @@ json::object inspect_recording(const fs::path& dir) {
         report["error"] = error.what();
     }
     report["verified"] = verified;
-    report["last_valid"] = last_valid;
-    report["replayable"] = last_valid > 0;
+    if (!tail_only) {
+        report["last_valid"] = last_valid;
+        report["replayable"] = last_valid > 0;
+    }
     if (verified < last || open_end || report.contains("error")) {
         json::array unknown{verified + 1, nullptr};
         if (!open_end && last > verified) unknown[1] = last;

@@ -53,6 +53,7 @@ def disconnect():
     lost = next(v for v in views if v['type'] == 'disconnect')
     assert not lost['valid'] and lost['L'] == 101 and lost['last_trusted_record'] < lost['record']
     recovery = next(v['recovery'] for v in views if v['connection'] == 2 and v['valid'])
+    assert views[-1]['last_recovery'] == recovery
     assert recovery['invalid_ms'] == lost['mono_ms'] and recovery['total_ms'] >= 50
     assert sum(recovery[k] for k in ['wait_ms', 'subscribe_ms', 'snapshot_ms', 'catch_up_ms']) == recovery['total_ms']
 
@@ -145,7 +146,7 @@ def network_errors():
     for handler, stage, options in [(HandshakeFault, 'WebSocket handshake', []), (Ready, 'DNS', ['--mock-dns-error'])]:
         views, paths, errors = run(handler, 530, *options, success=False)
         assert stage in errors and not views, errors
-        delays = [int(line.split("retry_ms=")[1]) for line in errors.splitlines() if 'retry_ms=' in line]
+        delays = [item["retry_ms"] for item in map(json.loads, errors.splitlines()) if "retry_ms" in item]
         assert len(delays) >= 3 and all(50 << n <= delay <= 60 << n for n, delay in enumerate(delays)), delays
 
     with tempfile.TemporaryDirectory() as name:
@@ -154,7 +155,8 @@ def network_errors():
             options = exchange.options
         failed = subprocess.run([exe, 'live', root / 'capture', *options, '--duration-ms', '200'],
                                 capture_output=True, text=True, timeout=4)
-        assert failed.returncode and 'TCP' in failed.stderr and 'retry_ms=1' in failed.stderr, failed
+        initial = next(item for item in map(json.loads, failed.stderr.splitlines()) if "retry_ms" in item)
+        assert failed.returncode and 'TCP' in initial['reason'] and 1000 <= initial['retry_ms'] <= 1200, failed
 
 
 with ThreadPoolExecutor(4) as pool:

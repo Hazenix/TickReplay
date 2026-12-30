@@ -1,0 +1,29 @@
+[Unit]
+Description=TickReplay private L2 capture
+After=network-online.target time-sync.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+EnvironmentFile=-/etc/tickreplay.env
+ExecStart=/usr/local/bin/tickreplay-start
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=77 78
+TimeoutStopSec=15s
+DynamicUser=yes
+StateDirectory=tickreplay
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/tickreplay
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -22,7 +22,7 @@ struct Lane {
     std::filesystem::path dir;
     LaneLimits limits;
     Clock::time_point started = Clock::now();
-    std::atomic<bool> ready{false};
+    std::atomic<bool> ready{false}, connected{false};
     MessageQueue market, disk, results{}, terminal{256, 2 * 1024 * 1024};
     std::atomic<Number> received{0}, market_drops{0}, disk_drops{0}, verified{0};
     std::atomic<size_t> market_peak{0}, disk_peak{0};
@@ -44,6 +44,7 @@ struct Lane {
     Number next_market = 0, resumed_event_ms = -1;
     bool waiting = false;
     std::deque<Number> processing_times;
+    boost::json::value last_recovery;
 
     // 仅由写盘线程持有。
     std::optional<Recorder> recorder;
@@ -58,10 +59,12 @@ struct Lane {
     void resume(const Message&, const Message&);
 
     std::mutex publication;
+    std::deque<Number> receive_times;
     std::shared_ptr<const boost::json::object> latest;
     Number revoked = 0;
     std::pair<Number, Number> revoked_round{};
     std::string reason, disk_error;
+    void event(std::string_view name, Number record, boost::json::object extra = {}) const;
     void revoke(const Message&, std::string cause);
     void interrupt(std::string cause, Number record, Number receive_ms);
 };
