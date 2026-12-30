@@ -1,5 +1,7 @@
 #include "feed/transport.hpp"
 #include <boost/asio/connect.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <charconv>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/host_name_verification.hpp>
 #include <boost/asio/ssl/stream.hpp>
@@ -18,7 +20,21 @@ namespace ws = beast::websocket;
 namespace ssl = net::ssl;
 using net::ip::tcp;
 using net::use_awaitable;
-using namespace std::chrono_literals;
+using namespace std::chrono;
+
+void Transport::check_status(unsigned status, std::string_view retry_after) {
+    std::string error = "HTTP " + std::to_string(status);
+    if (status == 401 || status == 403 || status == 451) denied = true;
+    if (status == 418 || status == 429) {
+        unsigned delay;
+        auto end = retry_after.data() + retry_after.size();
+        auto parsed = std::from_chars(retry_after.data(), end, delay);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !delay) delay = 60;
+        blocked_until = std::max(blocked_until, steady_clock::now() + seconds(delay));
+        error += " Retry-After=" + std::to_string(delay);
+    }
+    throw std::runtime_error(error);
+}
 
 struct Link : std::enable_shared_from_this<Link> {
     tcp::resolver resolver;
@@ -27,18 +43,22 @@ struct Link : std::enable_shared_from_this<Link> {
     std::string host;
     std::string stage;
     bool expired = false;
+    Transport& transport;
+    steady_clock::time_point rotate_at = steady_clock::time_point::max();
 
     Link(Transport& transport, std::string domain)
         : resolver(transport.io), socket(transport.io, transport.tls), deadline(transport.io),
-          host(transport.mock_port.empty() ? domain : "localhost") {}
+          host(transport.mock_port.empty() ? domain : "localhost"), transport(transport) {}
 
-    void watch(std::string name, std::chrono::seconds timeout = 10s) {
+    void watch(std::string name, milliseconds timeout = 10s) {
         stage = std::move(name);
-        deadline.expires_after(timeout);
+        if (transport.fast) timeout = timeout == 75s ? 900ms : 500ms;
+        deadline.expires_at(std::min(steady_clock::now() + timeout, rotate_at));
         deadline.async_wait([weak = weak_from_this()](boost::system::error_code error) {
             auto link = weak.lock();
             if (error || !link || link->deadline.expiry() > std::chrono::steady_clock::now()) return;
             link->expired = true;
+            if (link->deadline.expiry() == link->rotate_at) link->stage = "planned_rotation";
             link->resolver.cancel();
             boost::system::error_code ignored;
             link->socket.next_layer().close(ignored);
@@ -47,8 +67,11 @@ struct Link : std::enable_shared_from_this<Link> {
 
     net::awaitable<void> connect(const std::string& mock_port) {
         watch("DNS");
-        auto endpoints = co_await resolver.async_resolve(mock_port.empty() ? host : "127.0.0.1",
-                                                        mock_port.empty() ? "443" : mock_port, use_awaitable);
+        // 模拟 DNS 失败只在本机使用 numeric_host 解析非法地址，不发出外部查询。
+        auto address = transport.fail_dns ? "invalid" : mock_port.empty() ? host : "127.0.0.1";
+        auto flags = mock_port.empty() ? tcp::resolver::flags{} : tcp::resolver::numeric_host;
+        auto endpoints = co_await resolver.async_resolve(address, mock_port.empty() ? "443" : mock_port,
+                                                        flags, use_awaitable);
         watch("TCP");
         co_await net::async_connect(socket.next_layer(), endpoints, use_awaitable);
         watch("TLS");
@@ -59,7 +82,10 @@ struct Link : std::enable_shared_from_this<Link> {
     }
 
     std::runtime_error failure(const std::exception& error) const {
-        return std::runtime_error(stage + (expired ? " timeout: " : ": ") + error.what());
+        if (stage == "planned_rotation") return std::runtime_error(stage);
+        auto system_error = dynamic_cast<const boost::system::system_error*>(&error);
+        auto detail = system_error ? system_error->code().message() : error.what();
+        return std::runtime_error(stage + (expired ? " timeout: " : ": ") + detail);
     }
 };
 
@@ -78,7 +104,7 @@ net::awaitable<std::string> Transport::get(std::string path) {
         co_await http::async_read(link->socket, buffer, parser, use_awaitable);
         auto response = parser.release();
         if (response.result() != http::status::ok)
-            throw std::runtime_error("HTTP " + std::to_string(response.result_int()));
+            check_status(response.result_int(), std::string(response[http::field::retry_after]));
         co_return std::move(response.body());
     } catch (const std::exception& error) {
         throw link->failure(error);
@@ -94,7 +120,14 @@ net::awaitable<void> Transport::stream(std::string symbol,
         ws::stream<ssl::stream<tcp::socket>&> socket(link->socket);
         socket.read_message_max(4 * 1024 * 1024);
         for (auto& letter : symbol) letter = std::tolower(static_cast<unsigned char>(letter));
-        co_await socket.async_handshake(link->host, "/ws/" + symbol + "@depth@100ms", use_awaitable);
+        ws::response_type response;
+        boost::system::error_code error;
+        co_await socket.async_handshake(response, link->host, "/ws/" + symbol + "@depth@100ms",
+                                        net::redirect_error(use_awaitable, error));
+        if (error && response.result_int() >= 400)
+            check_status(response.result_int(), std::string(response[http::field::retry_after]));
+        if (error) throw boost::system::system_error(error);
+        link->rotate_at = steady_clock::now() + rotation;
         receive("connect", "subscribed");
         beast::flat_buffer buffer;
         link->watch("first depth");

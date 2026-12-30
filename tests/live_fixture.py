@@ -52,6 +52,7 @@ class Feed(BaseHTTPRequestHandler):
             self.send_header('Connection', 'Upgrade')
             self.send_header('Sec-WebSocket-Accept', base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
             self.end_headers()
+            self.close_connection = True
             self.stream(symbol)
         elif self.path.startswith('/api/v3/exchangeInfo?symbol='):
             self.metadata(self.path.split('=')[1])
