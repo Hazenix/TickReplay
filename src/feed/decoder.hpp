@@ -15,6 +15,7 @@ struct Message {
     Number record, receive_ms, connection, round;
     std::string type, raw;
     Number mono_ms = 0;
+    Number ingress_us = 0; // 本进程测量排队耗时，录制仍采用单调毫秒偏移。
 };
 
 Number units(std::string_view text, std::string_view increment);
