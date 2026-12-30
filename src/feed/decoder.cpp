@@ -1,3 +1,4 @@
+#include "market/features.hpp"
 #include "feed/decoder.hpp"
 #include <charconv>
 #include <limits>
@@ -141,7 +142,7 @@ json::object book_view(const Book& book, const Instrument& instrument, const Mes
                                        {"L", gap.previous_last}, {"recovered_record", gap.recovered_record}});
     auto bids = book.top_bids();
     auto asks = book.top_asks();
-    return {{"symbol", instrument.symbol}, {"tick", instrument.tick}, {"step", instrument.step},
+    json::object view{{"symbol", instrument.symbol}, {"tick", instrument.tick}, {"step", instrument.step},
             {"record", message.record}, {"receive_ms", message.receive_ms},
             {"connection", message.connection}, {"round", message.round}, {"type", message.type},
             {"active_connection", book.connection}, {"sync_round", book.sync_round},
@@ -152,6 +153,8 @@ json::object book_view(const Book& book, const Instrument& instrument, const Mes
             {"L", book.last}, {"version", book.version}, {"valid", book.valid}, {"reason", book.reason},
             {"bids", prices(bids)}, {"asks", prices(asks)},
             {"bid_coverage", coverage(bids)}, {"ask_coverage", coverage(asks)}};
+    add_features(view, &book);
+    return view;
 }
 
 } // namespace tick

@@ -1,3 +1,4 @@
+#include "market/features.hpp"
 #include "replay/csv.hpp"
 #include <algorithm>
 #include <charconv>
@@ -93,6 +94,7 @@ std::vector<json::object> read_csv(const std::string& file, const Instrument& in
                          {"symbol", instrument.symbol}, {"tick", instrument.tick}, {"step", instrument.step},
                          {"sample_ms", sample.time}, {"snapshot_id", sample.id}, {"valid", true},
                          {"bids", depth(sample.bids)}, {"asks", depth(sample.asks)}});
+        add_features(views.back(), nullptr);
     }
     return views;
 }
