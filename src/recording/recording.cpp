@@ -111,14 +111,19 @@ Message decode_record(std::string_view bytes) {
     return msg;
 }
 
-void scan(const fs::path& dir, const Header& header, Number last, const Visitor& visit) {
-    auto path = dir / "1.bin";
+fs::path file_for(const fs::path& dir, Number first, const char* suffix) {
+    return dir / (std::to_string(first) + suffix);
+}
+
+void scan(const fs::path& dir, const Header& header, Number first, Number last,
+          const Visitor& visit, bool complete = true) {
+    auto path = file_for(dir, first, ".bin");
     auto end = fs::file_size(path);
-    std::ifstream in(path, std::ios::binary), index(dir / "1.idx", std::ios::binary);
+    std::ifstream in(path, std::ios::binary), index(file_for(dir, first, ".idx"), std::ios::binary);
     char magic[4];
     require(in.read(magic, 4) && std::string_view(magic, 4) == "TR01", "unsupported recording version");
     require(json::parse(read_frame(in, end)) == metadata(header), "segment header mismatch");
-    for (Number n = 1; n <= last; ++n) {
+    for (Number n = first; n <= last; ++n) {
         auto offset = in.tellg();
         Message msg;
         try {
@@ -133,57 +138,134 @@ void scan(const fs::path& dir, const Header& header, Number last, const Visitor&
         }
         if (visit) visit(header, msg);
     }
-    require(in.peek() == EOF && index.peek() == EOF, "unexpected segment tail");
+    if (complete) require(in.peek() == EOF && index.peek() == EOF, "unexpected segment tail");
+}
+
+void save_status(const fs::path& dir, const Header& header, Number first, Number last,
+                 Number durable, Number processed, std::string_view status) {
+    auto info = metadata(header);
+    info["first"] = first;
+    info["last"] = last;
+    info["durable"] = std::min(durable, last);
+    info["processed"] = std::min(processed, last);
+    auto verified = std::min({durable, processed, last});
+    info["verified"] = verified;
+    info["status"] = status;
+    if (verified < last) info["unknown"] = json::array{std::max(first, verified + 1), last};
+    info["crc32c"] = crc(json::serialize(info));
+    auto sealed = status == "complete" || status == "partial";
+    atomic_write(file_for(dir, first, sealed ? ".json" : ".progress"), json::serialize(info));
+}
+
+json::object load_status(const fs::path& path) {
+    require(fs::is_regular_file(path) && fs::file_size(path) <= max_frame, "missing sealed manifest");
+    std::ifstream file(path);
+    auto info = json::parse(file).as_object();
+    auto checksum = info.at("crc32c").as_int64();
+    info.erase("crc32c");
+    require(crc(json::serialize(info)) == checksum, "manifest CRC32C mismatch");
+    return info;
 }
 
 } // namespace
 
-Recorder::Recorder(fs::path dir, Instrument instrument, std::string batch, std::string source)
-    : dir(dir), header{instrument, std::move(batch), std::move(source)} {
+Recorder::Recorder(fs::path dir, Instrument instrument, std::string batch, std::string source,
+                   SegmentLimits limits)
+    : dir(dir), header{instrument, std::move(batch), std::move(source)}, limits(limits) {
     units("0", instrument.tick);
     units("0", instrument.step);
+    require(limits.bytes > 0 && limits.duration_ms > 0 && limits.wait_ms >= 0, "invalid segment limits");
     require(fs::create_directories(dir), "recording directory exists");
-    data = create(dir / "1.bin");
-    index = create(dir / "1.idx");
-    data << "TR01" << frame(json::serialize(metadata(header)));
 }
 
-void Recorder::append(const Message& msg) {
+void Recorder::append(const Message& msg, bool acknowledge_write) {
     require(msg.record == last + 1, "non-contiguous append");
     require(!msg.type.empty() && msg.type.size() <= 255 && msg.raw.size() <= max_frame, "invalid message size");
+    poll(msg.mono_ms);
+    if (!first) {
+        first = msg.record;
+        started = synced = msg.mono_ms;
+        data = create(file_for(dir, first, ".bin"));
+        index = create(file_for(dir, first, ".idx"));
+        data << "TR01" << frame(json::serialize(metadata(header)));
+    }
     auto payload = pack(msg.record) + pack(msg.receive_ms) + pack(msg.connection) + pack(msg.round)
         + pack(msg.mono_ms) + pack(uint8_t(msg.type.size())) + msg.type + msg.raw;
     auto offset = data.tellp();
     data << frame(payload);
     index << index_entry(msg, offset);
     last = msg.record;
+    if (acknowledge_write && written + 1 == last) written = last;
+    if (data.tellp() >= limits.bytes) rotate(msg.mono_ms);
 }
 
+// 两个来源各自有序。任一通道缺号后冻结，不能以最后收到的编号冒充连续进度。
 void Recorder::confirm(Number record) {
-    require(record == processed + 1, "missing disposition");
-    processed = record;
+    if (record == processed + 1) processed = record;
+}
+
+void Recorder::flush(Number mono_ms) {
+    data.flush();
+    index.flush();
+    sync_file(file_for(dir, first, ".bin"));
+    sync_file(file_for(dir, first, ".idx"));
+    durable = written;
+    synced = mono_ms;
+}
+
+void Recorder::rotate(Number mono_ms) {
+    flush(mono_ms);
+    data.close();
+    index.close();
+    waiting.push_back({first, last, mono_ms});
+    if (verified() < last)
+        save_status(dir, header, first, last, durable, processed, "waiting");
+    first = 0;
+}
+
+void Recorder::publish(Number mono_ms, bool done) {
+    while (!waiting.empty()) {
+        auto segment = waiting.front();
+        bool complete = verified() >= segment.last;
+        if (!complete && !done && mono_ms - segment.time_ms < limits.wait_ms) break;
+        scan(dir, header, segment.first, segment.last, {});
+        save_status(dir, header, segment.first, segment.last, durable, processed,
+                    complete ? "complete" : "partial");
+        waiting.pop_front();
+    }
+}
+
+void Recorder::poll(Number mono_ms) {
+    if (first && mono_ms - started >= limits.duration_ms) rotate(mono_ms);
+    if (first && mono_ms - synced >= 1000) {
+        flush(mono_ms);
+        save_status(dir, header, first, last, durable, processed, "writing");
+    }
+    publish(mono_ms, false);
 }
 
 void Recorder::finish() {
-    data.close();
-    index.close();
-    sync_file(dir / "1.bin");
-    sync_file(dir / "1.idx");
-    require(last > 0 && processed == last, "unconfirmed recording");
-    scan(dir, header, last, {});
-    auto manifest = metadata(header);
-    manifest["last"] = manifest["verified"] = last;
-    atomic_write(dir / "1.json", json::serialize(manifest));
+    require(last > 0, "empty recording");
+    if (first) rotate(synced);
+    // 调用者已排空两个通道，不会再收到新的确认。
+    publish(synced, true);
 }
 
 void read_recording(const fs::path& dir, const Visitor& visit) {
-    auto path = dir / "1.json";
-    require(fs::is_regular_file(path) && fs::file_size(path) <= max_frame, "missing sealed manifest");
-    std::ifstream file(path);
-    auto manifest = json::parse(file).as_object();
-    auto last = manifest.at("verified").as_int64();
-    require(last > 0 && manifest.at("last") == last, "invalid manifest range");
-    scan(dir, parse_header(manifest), last, visit);
+    auto header = parse_header(load_status(dir / "1.json"));
+    for (Number first = 1; ; ) {
+        auto path = file_for(dir, first, ".json");
+        if (!fs::exists(path)) break;
+        auto info = load_status(path);
+        auto verified = info.at("verified").as_int64();
+        auto last = info.at("last").as_int64();
+        require(info.at("first") == first && first <= last && verified <= last &&
+                verified == std::min(info.at("durable").as_int64(), info.at("processed").as_int64()) &&
+                metadata(header) == metadata(parse_header(info)), "invalid manifest range or identity");
+        if (verified >= first) scan(dir, header, first, verified, visit, verified == last);
+        if (verified < last) break;
+        first = last + 1;
+    }
 }
 
 json::object recorded_view(Book& book, const Header& header, const Message& msg) {
