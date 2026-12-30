@@ -23,8 +23,14 @@ int main(int argc, char** argv) {
             rebuild_index(argv[2]);
             return 0;
         }
-        if (argc == 3 && std::string_view(argv[1]) == "inspect") {
-            std::cout << boost::json::serialize(inspect_recording(argv[2])) << '\n';
+        if (argc >= 3 && std::string_view(argv[1]) == "inspect") {
+            Number begin = 0, end = 0;
+            if (argc == 6 && std::string_view(argv[3]) == "--measure") {
+                begin = units(argv[4], "1");
+                end = units(argv[5], "1");
+                if (begin < 1 || end < begin) throw std::invalid_argument("invalid measurement range");
+            } else if (argc != 3) throw std::invalid_argument("inspect DIR [--measure FIRST LAST]");
+            std::cout << boost::json::serialize(inspect_recording(argv[2], false, begin, end)) << '\n';
             return 0;
         }
         if (argc > 1 && (std::string_view(argv[1]) == "record" || std::string_view(argv[1]) == "replay"))
