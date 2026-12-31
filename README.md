@@ -2,11 +2,11 @@
 
 用 C++20 重建 L2 价位簿。采集、历史回放和故障实验使用同一个程序，各进程独立运行。默认使用合成输入。程序不需要交易凭据，不提供下单功能。
 
-已在 macOS 和隔离 Debian 虚拟机用合成输入验收。真实行情、云主机长跑和容量估算仍待核实数据许可及部署地点。可直接查看[分项验收](docs/验收记录.md)、[审查记录](docs/审查记录.md)、[合成基准](docs/性能基准.md)和[单项优化对照](docs/优化实验.md)。
+已在 macOS 和隔离 Debian 虚拟机用合成输入验收。真实行情、云主机长跑和容量估算仍待核实数据许可及部署地点。可直接查看[分项验收](docs/验收记录.md)、[审查记录](docs/审查记录.md)、[故障复测](docs/故障复测.md)、[合成基准](docs/性能基准.md)和[单项优化对照](docs/优化实验.md)。
 
 ## 本地构建
 
-需要支持 C++20 的 GCC 或 Clang、CMake 3.20+、Boost.JSON、Boost.Beast、OpenSSL 和 Python 3.9+。Linux 的进程隔离测试还需 `/proc`、支持 `pidfd_open` 的内核及 `ionice`。以 Debian 13 为例，在安装依赖后从仓库根目录运行以下命令。
+需要支持 C++20 的 GCC 或 Clang、CMake 3.20+、Boost.JSON、Boost.Beast、OpenSSL 和 Python 3.9+。Linux 的看板离线任务需要启用 Landlock ABI 3 或更新版本，编译时需要含 `LANDLOCK_ACCESS_FS_TRUNCATE` 的内核头文件。进程隔离测试还需 `/proc`、支持 `pidfd_open` 的内核及 `ionice`。以 Debian 13 为例，在安装依赖后从仓库根目录运行以下命令。
 
 ```sh
 sudo apt-get install g++ cmake ninja-build libboost-json-dev libssl-dev openssl python3 util-linux
@@ -85,6 +85,10 @@ build/tickreplay replay "$run/partial" | wc -l
 ```
 
 把 `--omit-market` 换为 `--omit-disk` 可模拟另一路确认缺失。两次录制需使用不同的新目录。合成命令支持 `--lag-market`、`--lag-disk` 和 `--lag-result`，数值表示积压条数。只读回放按段首记录号查找已发布的清单。活动段或等待确认的段即使存在二进制文件，也不对回放开放。部分封存的段只可播放已确认前缀。停录恢复后，`inspect` 的 `recording_gaps` 和 `recording_gap_reasons` 按顺序对应。回放、定位与导出中的 `recording_gap_reason` 区分行情过载和写盘故障。每段从首条记录起满 5 分钟或满 128 MiB 即轮转，单条记录不会拆开。
+
+`verified` 表示双路确认进度，`available_to` 表示已开放的末条记录号，遇到空洞还需查看 `recording_gaps`。只存在活动段时，即使有确认进度，`available_to=null`、`replayable=false`。定位到尚未封存的时间会返回 `unknown_tail`，不会沿用前一段的报价。
+
+实时连接等待 `exchangeInfo` 时先保存原始帧。若在此期间停机，`inspect` 返回 `reason=metadata_pending`，`durable` 仅表示原文的落盘位置。未取得精度的原文不开放回放。若元数据稍后有效，则以同批次封存清单的精度为准。此类录制需要使用支持该头部的新版读取程序。
 
 ## 外部 L2 快照
 
