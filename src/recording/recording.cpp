@@ -1,3 +1,4 @@
+#include "market/features.hpp"
 #include "recording/checkpoint.hpp"
 #include "recording/recording.hpp"
 #include <boost/crc.hpp>
@@ -220,6 +221,16 @@ json::object load_status(const fs::path& path) {
     auto checksum = info.at("crc32c").as_int64();
     info.erase("crc32c");
     require(crc(json::serialize(info)) == checksum, "manifest CRC32C mismatch");
+    // 进度与清单共用校验格式。恢复备份时即使文件改了名，也不能改变开放范围。
+    if (path.extension() == ".json") {
+        auto verified = info.at("verified").as_int64(), last = info.at("last").as_int64();
+        require((info.at("status") == "complete" && verified == last) ||
+                (info.at("status") == "partial" && verified < last), "invalid sealed manifest");
+    } else if (path.extension() == ".progress") {
+        auto& status = info.at("status");
+        require(status == "writing" || status == "waiting" || status == "metadata_pending",
+                "invalid progress status");
+    }
     return info;
 }
 
@@ -344,7 +355,10 @@ void Recorder::append(const Message& msg, bool acknowledge_write) {
     data << frame(payload);
     index << index_entry(msg, offset);
     // 首条时间戳用于判断查询是否已进入活动段，不构成持久化或封存确认。
-    if (msg.record == first) index.flush();
+    if (msg.record == first) {
+        data.flush();
+        index.flush();
+    }
     last = msg.record;
     if (acknowledge_write && written + 1 == last) written = last;
     if (data.tellp() >= limits.bytes) rotate(msg.mono_ms);
@@ -465,7 +479,20 @@ std::shared_ptr<RecoveryCheckpoint> load_checkpoint(const fs::path& dir, const H
             saved.at("symbol").as_string() != header.instrument.symbol ||
             saved.at("tick").as_string() != header.instrument.tick ||
             saved.at("step").as_string() != header.instrument.step) return {};
-        return std::make_shared<RecoveryCheckpoint>(CheckpointTimer::restore(state), std::move(saved));
+        auto book = CheckpointTimer::restore(state);
+        if (header.gap_reason == "confirmation_timeout" && !book.window.samples.empty()) {
+            if (!header.recovery) {
+                // 起点之前的价差不可核验，只从检查点的当前报价开始预热。
+                auto [event_ms, spread] = book.window.samples.back();
+                book.reset_window();
+                book.window.observe(event_ms, spread);
+                add_features(saved, &book);
+            } else if (book.window.samples.front().first < header.recovery->book.feature_event_ms) {
+                // 后续检查点按接收时间生成，其事件时间窗口仍可能跨缺口。
+                return {};
+            }
+        }
+        return std::make_shared<RecoveryCheckpoint>(std::move(book), std::move(saved));
     } catch (const std::exception&) {
         // 检查点损坏或不兼容时回退至另一个检查点或完整同步，原始记录错误仍需报告。
         return {};
@@ -572,13 +599,15 @@ json::object seek_recording(const fs::path& dir, Number target_ms, Book* restore
         if (!fs::exists(file_for(dir, first, ".json"))) {
             if (reached || (!fs::exists(file_for(dir, first, ".bin")) &&
                             !fs::exists(file_for(dir, first, ".progress")))) break;
-            // 活动段只取首条时刻作为不可用边界，不读取该段的盘口或检查点。
-            std::ifstream index(file_for(dir, first, ".idx"), std::ios::binary);
-            char bytes[entry_bytes];
-            if (index.read(bytes, sizeof(bytes))) {
-                std::string_view entry(bytes, sizeof(bytes));
-                auto since = take<Number>(entry);
-                if (take<Number>(entry) == first && target_ms < since) break;
+            // 活动段没有索引校验和。仅在首帧 CRC 和索引都通过时，才允许沿用前段报价。
+            try {
+                Number since = 0;
+                scan(dir, header, first, first, [&](const Header&, const Message& msg) {
+                    since = msg.receive_ms;
+                }, false);
+                if (target_ms < since) break;
+            } catch (const std::exception&) {
+                // 首帧可能仍在写入，无法判断边界时保持未知。
             }
             view["reason"] = "unknown_tail";
             view["unknown"] = json::array{first, nullptr};
@@ -589,6 +618,7 @@ json::object seek_recording(const fs::path& dir, Number target_ms, Book* restore
         check_status(info, header, first);
         auto verified = info.at("verified").as_int64(), last = info.at("last").as_int64();
         if (!reached) {
+            find_recovery(dir, header, info);
             auto contents = read_index(dir, first, verified);
             if (auto checksum = info.if_contains("index_crc32c"))
                 require(*checksum == crc(contents), "index CRC32C mismatch");
@@ -614,7 +644,9 @@ json::object seek_recording(const fs::path& dir, Number target_ms, Book* restore
                 require(record >= first && record <= verified, "checkpoint outside verified range");
                 if (!ranges.empty() && record <= ranges.back().last)
                     candidates.emplace_back(record, pair.at(1).as_int64());
-                else if (!next_valid) next_valid = record;
+                else if (!next_valid && (header.restores(record) ||
+                         load_checkpoint(dir, header, record, pair.at(1).as_int64())))
+                    next_valid = record;
             }
         }
         if (verified < last) {
@@ -657,6 +689,11 @@ json::object seek_recording(const fs::path& dir, Number target_ms, Book* restore
     Number checkpoint = 0;
     for (auto candidate = candidates.rbegin(); candidate != candidates.rend(); ++candidate) {
         auto [record, checksum] = *candidate;
+        if (header.restores(record)) {
+            // 独立起点已经校验过，由 recorded_view 补齐可能与之重合的断档标记。
+            checkpoint = record;
+            break;
+        }
         auto state = load_checkpoint(dir, header, record, checksum);
         if (!state || state->view.at("receive_ms").as_int64() > target_ms) continue;
         book = std::move(state->book);
@@ -668,7 +705,7 @@ json::object seek_recording(const fs::path& dir, Number target_ms, Book* restore
         if (last < checkpoint) continue;
         scan(dir, header, first, last, [&](const Header& meta, const Message& msg) {
             require(msg.receive_ms <= target_ms, "future record in time index");
-            if (msg.record == checkpoint) {
+            if (msg.record == checkpoint && !meta.restores(msg.record)) {
                 require(view.at("receive_ms") == msg.receive_ms, "checkpoint time mismatch");
                 view["batch"] = meta.batch;
                 view["source"] = meta.source;

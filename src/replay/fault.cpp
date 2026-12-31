@@ -101,10 +101,11 @@ struct Experiment {
             auto msg = source;
             msg.record = ++delivery;
             msg.receive_ms = now;
-            if (header.restores(source.record) && source.record < plan.record) {
-                // 仅在注入之前共用独立可信起点，之后不得用对照状态覆盖故障路。
-                receiver = normal;
-                observed = original;
+            if (action == "pass" && header.restores(source.record) &&
+                (source.record <= plan.record || plan.record < header.gap_first)) {
+                // 跨历史断档后两路共用独立起点。重复投递的第二次仍须经过接收端。
+                receiver = header.recovery->book;
+                observed = header.recovery->view;
                 observed["record"] = msg.record;
             } else if (action == "simulated_snapshot") {
                 simulated_snapshot(std::move(msg));
@@ -150,6 +151,10 @@ struct Experiment {
             old_snapshot.reset();
         }
         if (pending && plan.action == "delay" && due <= msg.receive_ms) release(due);
+        // 独立检查点只给出处理后的状态，无法还原丢失或延迟这条消息之前的盘口。
+        if (msg.record == plan.record && header.gap_reason == "confirmation_timeout" &&
+            !normal.version && !(header.restores(msg.record) && plan.action == "duplicate"))
+            throw std::invalid_argument("missing pre-fault context after recording gap");
         if (header.restores(msg.record)) {
             normal = header.recovery->book;
             original = header.recovery->view;

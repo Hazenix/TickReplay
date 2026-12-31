@@ -66,9 +66,12 @@ def capture(root, *options, trace=subprocess.DEVNULL):
                 yield port, feed.inputs, proc.pid
             finally:
                 proc.terminate()
-                for channel in feed.inputs.values():
-                    channel.put(None)
-                assert proc.wait(timeout=10) == 0
+                try:
+                    # 先等采集进程退出，避免模拟端抢先关闭 TLS 令正常停机变成断网。
+                    assert proc.wait(timeout=10) == 0
+                finally:
+                    for channel in feed.inputs.values():
+                        channel.put(None)
 
 
 def verify(root, symbol, expected, live=None):

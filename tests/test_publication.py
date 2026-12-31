@@ -73,6 +73,15 @@ if __name__ == "__main__":
             assert not pending["valid"] and pending["reason"] == "unknown_tail", pending
             assert pending["last_verified"] == 4 and pending["unknown"] == [5, None]
             assert not pending["bids"] and not pending["asks"]
+            # 活动段的索引没有封存校验和。不能因一个时间位翻转而误用上一段报价。
+            index = open_tail / "5.idx"
+            original_index = index.read_bytes()
+            try:
+                index.write_bytes(bytes([original_index[0] ^ 2]) + original_index[1:])
+                changed, = run("seek", open_tail, "1001")
+                assert not changed["valid"] and changed["reason"] == "unknown_tail", changed
+            finally:
+                index.write_bytes(original_index)
             wait_for(open_tail / "5.progress")
             report, = run("inspect", open_tail)
             assert report["replayable"] and report["verified"] == 5 and report["available_to"] == 4

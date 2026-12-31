@@ -108,6 +108,12 @@ if __name__ == "__main__":
         assert not report["replayable"] and report["available_to"] is None, report
         assert "missing sealed manifest" in run("replay", crash, fail=True)
         run("reindex", crash, fail=True)
+        # 还原时错把进度文件放到清单路径，CRC 仍然正确，也不能开放未封存的记录。
+        (crash / "1.json").write_bytes((crash / "1.progress").read_bytes())
+        incorrect, = run("inspect", crash)
+        assert incorrect["status"] == "damaged" and not incorrect["replayable"], incorrect
+        for command in [("seek", crash, "1000"), ("replay", crash), ("reindex", crash)]:
+            assert "invalid sealed manifest" in run(*command, fail=True)
         stale = Path(tmp) / "stale"
         run("record", stale, rows=seven[:1])
         assert not run("inspect", stale)[0]["replayable"]

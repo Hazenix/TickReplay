@@ -57,3 +57,58 @@ if __name__ == "__main__":
                known_asks=[[p, 1] for p in range(102, 118)], checkpoint=2, **hand[2])
         verify(seek(deep, 1001), checkpoint=2, **hand[4])
         verify(seek(deep, 1003), checkpoint=7, **hand[6])
+
+        # 第 4 条确认超时。第 7、8 条相隔 60 秒接收，事件时间只推进了 1 毫秒。
+        def step(receive, event, update):
+            payload = dict(e="depthUpdate", E=event, s="BTCUSDT", U=update, u=update, b=[], a=[])
+            return f"{receive}\t1\t1\tdelta\t" + json.dumps(payload, separators=(",", ":"))
+
+        timeout = Path(tmp) / "timeout"
+        prefix = seven[:4] + [step(1005, 905, 104), step(1006, 906, 105), step(61000, 60900, 106)]
+        options = ("--segment-bytes", "663", "--lag-result", "1", "--wait-ms", "0")
+        run("record", timeout, *options, rows=prefix + [step(121000, 60901, 107)])
+        assert all((timeout / f"{record}.cp").exists() for record in (7, 8))
+        history = run("replay", timeout)
+        assert [row["record"] for row in history] == [1, 2, 3, 5, 6, 7, 8]
+        assert not history[3]["valid"] and not history[4]["valid"]
+        for row in history[-2:]:
+            verify(row, valid=True, warming=True, avg_spread_60s=None)
+            verify(seek(timeout, row["receive_ms"]), **row)
+        _, state, following, _ = run("play", timeout, "--paused", rows=["seek 61000", "step"])
+        verify(state, record=7, warming=True, avg_spread_60s=None)
+        verify(following, record=8, warming=True, avg_spread_60s=None)
+
+        warmed = Path(tmp) / "warmed"
+        run("record", warmed, *options, rows=prefix + [step(121000, 120900, 107)])
+        verify(run("replay", warmed)[-1], warming=False, avg_spread_60s=3)
+        verify(seek(warmed, 121000), warming=False, avg_spread_60s=3)
+
+        immediate = Path(tmp) / "immediate"
+        run("record", immediate, *options, rows=seven[:4] + [step(61000, 60900, 104)])
+        first = run("replay", immediate)[-1]
+        verify(first, recording_gap_first=4, recording_gap_last=4, warming=True)
+        verify(seek(immediate, 61000), checkpoint=5, **first)
+
+        # 超时前、独立检查点本身及其后的重复投递均不能制造盘口差异。
+        for target in ("3", "7", "8"):
+            experiment = run("fault", timeout, "BTCUSDT", "duplicate", target)
+            assert experiment[-1]["first_difference"] is None, experiment[-1]
+            initial = next(row for row in experiment if row.get("source_record") == 7)
+            for route in ("normal", "fault"):
+                verify(initial[route], valid=True, warming=True, avg_spread_60s=None, L=106)
+            duplicate = next(row for row in experiment if row["action"] == "duplicate")
+            assert duplicate["fault"]["disposition"] == "covered"
+        for target in ("5", "7"):
+            error = run("fault", timeout, "BTCUSDT", "drop", target, fail=True)
+            assert "missing pre-fault context" in error
+
+        # 清单中有检查点编号仍需验证文件。损坏时不能承诺该位置恢复。
+        (timeout / "7.cp").write_bytes(b"broken")
+        verify(run("inspect", timeout)[0], last_valid=8, recording_gaps=[[4, 4]])
+        verify(seek(timeout, 1000), reason="recording_gap", valid=False, next_valid_record=8)
+        verify(seek(timeout, 61000), reason="missing_context", valid=False, next_valid_record=8)
+        verify(seek(timeout, 121000), valid=True, warming=True, checkpoint=8)
+        (timeout / "8.cp").unlink()
+        verify(run("inspect", timeout)[0], last_valid=3, recording_gaps=[[4, 4]])
+        verify(seek(timeout, 1000), reason="recording_gap", valid=False, next_valid_record=0)
+        verify(seek(timeout, 121000), reason="missing_context", valid=False, next_valid_record=0)
