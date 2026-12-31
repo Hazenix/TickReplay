@@ -9,12 +9,20 @@
 
 namespace tick {
 
+struct RecoveryCheckpoint {
+    Book book;
+    boost::json::object view;
+};
+
 struct Header {
     Instrument instrument;
     std::string batch, source;
     std::shared_ptr<const Book> anchor;
     Number gap_first = 0, gap_last = 0;
     std::string gap_reason{};
+    std::shared_ptr<const RecoveryCheckpoint> recovery{};
+
+    bool restores(Number record) const { return recovery && recovery->view.at("record") == record; }
 };
 
 struct SegmentLimits {
@@ -29,10 +37,13 @@ public:
              SegmentLimits limits = {});
     Recorder(std::filesystem::path dir, Header header, const Message& next, const std::string& anchor,
              Number gap_first, Number since_ms, std::string reason);
+    bool awaiting_precision() const { return header.instrument.tick.empty(); }
+    void set_precision(const Instrument&);
     void append(const Message&, bool acknowledge_write = true);
     void confirm(Number record, std::string checkpoint = {});
     void poll(Number mono_ms);
     void finish();
+    void seal_prefix(Number& since_ms);
     Number published() const { return sealed; }
     Number verified() const { return std::min(durable, processed); }
 
@@ -48,6 +59,7 @@ private:
     std::map<Number, std::string> checkpoints;
     Number first = 0, last = 0, started = 0, synced = 0;
     Number written = 0, durable = 0, processed = 0, sealed = 0;
+    Number first_unflushed_ms = -1;
 
     void flush(Number mono_ms);
     void rotate(Number mono_ms);

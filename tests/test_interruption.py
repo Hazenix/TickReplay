@@ -14,6 +14,7 @@ from test_seek import seek
 
 class Continuous(Feed):
     count = 21
+    oversize_at = None
 
     def snapshot(self, symbol):
         self.send_json({"lastUpdateId": 100, "bids": [["100", "1"]], "asks": [["101", "1"]]})
@@ -23,6 +24,8 @@ class Continuous(Feed):
             last = 101 + n
             payload = json.dumps(dict(e="depthUpdate", s=symbol, E=n * 30000, U=last if n else 98,
                                       u=last, b=[["100", str(n + 1)]], a=[]))
+            if n == self.oversize_at:
+                payload += " " * 32768
             self.wfile.write(frame(payload.encode()))
             time.sleep(.05)
         self.rfile.read(1)
@@ -126,18 +129,66 @@ class Limited(Continuous):
 
 
 # 只限制采集子进程的单文件大小，实际触发写入失败，不改变主机余量。
-with tempfile.TemporaryDirectory() as tmp:
-    root = Path(tmp)
-    with Exchange(root, Limited) as exchange:
+def limited_capture(root, handler, limit, duration):
+    with Exchange(root, handler) as exchange:
         launch = """import os, sys, resource, signal
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-resource.setrlimit(resource.RLIMIT_FSIZE, (512, 512))
+limit = int(sys.argv.pop(1))
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
 os.execv(sys.argv[1], sys.argv[1:])
 """
-        result = subprocess.run([sys.executable, "-c", launch, sys.argv[1], "live", root / "capture",
-                                 *exchange.options, "--mock-fast", "--duration-ms", "1750"],
+        result = subprocess.run([sys.executable, "-c", launch, str(limit), sys.argv[1], "live", root / "capture",
+                                 *exchange.options, "--mock-fast", "--duration-ms", str(duration)],
                                 text=True, capture_output=True, timeout=8)
         assert result.returncode == 0 and "recording interrupted" in result.stderr, result.stderr
-        data = list(map(json.loads, result.stdout.splitlines()))
-        assert any(v["valid"] and v["recording"] == "interrupted" and v["L"] >= 124 for v in data)
-        assert all(v["verified"] == 0 for v in data)
+        return list(map(json.loads, result.stdout.splitlines()))
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    data = limited_capture(Path(tmp), Limited, 512, 1750)
+    assert any(v["valid"] and v["recording"] == "interrupted" and v["L"] >= 124 for v in data)
+    assert all(v["verified"] == 0 for v in data)
+
+
+class PartialWrite(Continuous):
+    count = 53
+    # 先完成至少一次刷盘，再让一条合法增量超过单文件限制。后续小分段可以重新写入。
+    oversize_at = 31
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    data = limited_capture(root, PartialWrite, 16384, 3100)
+    path = root / "capture" / data[0]["batch"] / "BTCUSDT"
+    prefix = next(v["verified"] for v in data if v["verified"] > 0)
+    interrupted = next(v for v in data if v["recording"] == "interrupted")
+    assert prefix >= 10 and interrupted["verified"] >= prefix, (prefix, interrupted["verified"])
+    assert data[-2]["recording"] == "recording"
+    report, = run("inspect", path)
+    (first, last), = report["recording_gaps"]
+    assert first == interrupted["verified"] + 1 and last >= first, report
+    history = run("replay", path)
+    assert [v["record"] for v in history] == [v["record"] for v in data if not first <= v["record"] <= last]
+    for view in history[:first - 1]:
+        original = data[view["record"] - 1]
+        assert all(view[key] == original[key] for key in ("receive_ms", "L", "valid", "bids", "asks"))
+    assert seek(path, data[9]["receive_ms"])["L"] == data[9]["L"]
+    assert seek(path, data[first - 1]["receive_ms"])["unknown"] == [first, last]
+    assert seek(path, data[last]["receive_ms"])["record"] == last + 1
+
+
+# 最后一次刷盘失败且不再有后续增量时，停机仍应尽力封存已确认前缀。
+class FinalFlush(Continuous):
+    count = 30
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    data = limited_capture(root, FinalFlush, 5000, 1850)
+    path = root / "capture" / data[0]["batch"] / "BTCUSDT"
+    report, = run("inspect", path)
+    assert report["status"] == "partial" and report["replayable"], report
+    assert report["verified"] == max(v["verified"] for v in data) >= 10
+    assert len(run("replay", path)) == report["verified"]
+    assert seek(path, data[9]["receive_ms"])["record"] == 10
+    assert seek(path, data[report["verified"]]["receive_ms"])["reason"] == "unknown_tail"

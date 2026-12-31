@@ -1,76 +1,140 @@
 #include "app/service.hpp"
 #include "recording/recording.hpp"
+#include <algorithm>
+#include <atomic>
+#include <charconv>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <fcntl.h>
-#include <iostream>
+#include <limits>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <sys/file.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <csignal>
-#include <fstream>
-#include <linux/ioprio.h>
-#include <sys/prctl.h>
-#include <sys/resource.h>
-#include <sys/syscall.h>
-#endif
 
 namespace tick {
 namespace fs = std::filesystem;
 
+namespace {
+struct EventQueue {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::string> pending;
+    size_t bytes = 0;
+    std::atomic<size_t> dropped{0};
+    bool stopping = false;
+
+    void write_events() {
+        std::unique_lock lock(mutex);
+        for (;;) {
+            changed.wait(lock, [&] { return stopping || !pending.empty(); });
+            if (pending.empty()) return;
+            // 保留队首直到写完。其他线程只向队尾追加，绝不持锁等待 stderr。
+            std::string_view remaining = pending.front();
+            lock.unlock();
+            while (!remaining.empty()) {
+                auto count = ::write(STDERR_FILENO, remaining.data(), remaining.size());
+                if (count < 0 && errno == EINTR) continue;
+                if (count <= 0) {
+                    ++dropped;
+                    break;
+                }
+                remaining.remove_prefix(count);
+            }
+            lock.lock();
+            bytes -= pending.front().size();
+            pending.pop_front();
+            if (pending.empty()) changed.notify_all();
+        }
+    }
+};
+
+struct EventWriter {
+    std::shared_ptr<EventQueue> queue = std::make_shared<EventQueue>();
+    std::thread worker{[events = queue] { events->write_events(); }};
+
+    ~EventWriter() {
+        // 管道或日志盘一直阻塞时，进程仍须有界退出。工作线程保有独立队列的生命周期。
+        std::unique_lock lock(queue->mutex);
+        queue->stopping = true;
+        queue->changed.notify_one();
+        bool drained = queue->changed.wait_for(lock, std::chrono::milliseconds(100),
+                                               [&] { return queue->pending.empty(); });
+        lock.unlock();
+        if (drained) worker.join();
+        else worker.detach();
+    }
+};
+
+EventQueue& event_queue() {
+    static EventWriter writer;
+    return *writer.queue;
+}
+} // namespace
+
 void log_event(boost::json::object event) {
     using namespace std::chrono;
+    auto& queue = event_queue();
+    auto dropped = queue.dropped.exchange(0);
+    if (dropped) event["dropped_logs"] = dropped;
     event["utc_ms"] = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-    auto line = boost::json::serialize(event);
-    static std::mutex log_mutex;
-    std::lock_guard lock(log_mutex);
-    std::cerr << line << '\n';
+    auto line = boost::json::serialize(event) + '\n';
+    std::lock_guard lock(queue.mutex);
+    if (queue.pending.size() >= 256 || queue.bytes + line.size() > 1024 * 1024) {
+        queue.dropped += dropped + 1;
+        return;
+    }
+    queue.bytes += line.size();
+    queue.pending.push_back(std::move(line));
+    queue.changed.notify_one();
 }
 
-#ifdef __linux__
-void limit_offline(std::string_view parent) {
-    // 只约束看板启动的离线子进程。父进程异常退出时也能终止被暂停的任务。
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || parent != std::to_string(getppid()))
-        throw std::runtime_error("offline task lost its parent");
-    if (setpriority(PRIO_PROCESS, 0, std::max(10, getpriority(PRIO_PROCESS, 0))) < 0 ||
-        syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)) < 0)
-        throw std::system_error(errno, std::generic_category(), "offline scheduling limits");
-    // 限制启动后额外映射的空间，保留装载器和内存检查器已映射的区域。
-    rlimit limit{};
-    rlim_t pages;
-    if (!(std::ifstream("/proc/self/statm") >> pages) || getrlimit(RLIMIT_AS, &limit) < 0)
-        throw std::runtime_error("cannot read offline address space");
-    limit.rlim_cur = std::min(limit.rlim_cur, pages * sysconf(_SC_PAGESIZE) + (256UL << 20));
-    if (setrlimit(RLIMIT_AS, &limit) < 0)
-        throw std::system_error(errno, std::generic_category(), "offline memory limit");
+void flush_timeout_events() {
+    auto& queue = event_queue();
+    std::unique_lock lock(queue.mutex);
+    queue.changed.wait_for(lock, std::chrono::milliseconds(20), [&] { return queue.pending.empty(); });
 }
-#endif
 
-void preflight(const fs::path& root) {
+std::string preflight(const fs::path& root) {
     if (::access(root.c_str(), W_OK | X_OK) < 0)
         throw std::system_error(errno, std::generic_category(), "recording directory permissions");
     auto available = fs::space(root).available;
     log_event({{"event", "preflight"}, {"free_bytes", available}, {"low_space", available < 128 * 1024 * 1024}});
-    for (auto symbol : {"BTCUSDT", "ETHUSDT", "SOLUSDT"}) {
-        fs::path latest;
-        auto modified = fs::file_time_type::min();
-        for (const auto& batch : fs::directory_iterator(root)) {
-            if (batch.is_symlink() || !batch.is_directory()) continue;
-            auto history = batch.path() / symbol;
+    // 持有采集锁时分配递增批次。修复旧索引会改目录时间，系统时钟也可能回拨。
+    struct Previous {
+        const char* symbol;
+        uint64_t number = 0;
+        fs::path path{};
+    } previous[] = {{"BTCUSDT"}, {"ETHUSDT"}, {"SOLUSDT"}};
+    uint64_t next = std::chrono::system_clock::now().time_since_epoch().count();
+    for (const auto& batch : fs::directory_iterator(root)) {
+        if (batch.is_symlink() || !batch.is_directory()) continue;
+        auto name = batch.path().filename().string();
+        uint64_t id;
+        auto [end, error] = std::from_chars(name.data(), name.data() + name.size(), id);
+        if (error != std::errc{} || end != name.data() + name.size()) continue;
+        if (id == std::numeric_limits<uint64_t>::max()) throw std::overflow_error("batch ID exhausted");
+        next = std::max(next, id + 1);
+        for (auto& last : previous) {
+            if (!last.path.empty() && id <= last.number) continue;
+            auto history = batch.path() / last.symbol;
             if (fs::is_symlink(history) || !fs::is_directory(history)) continue;
-            auto time = fs::last_write_time(history);
-            if (time > modified) {
-                latest = history;
-                modified = time;
-            }
+            last.number = id;
+            last.path = history;
         }
-        if (latest.empty()) continue;
-        auto report = inspect_recording(latest, true);
+    }
+    for (const auto& last : previous) {
+        if (last.path.empty()) continue;
+        auto report = inspect_recording(last.path, true);
         report["event"] = "previous_tail";
-        report["batch"] = latest.parent_path().filename().string();
-        report["symbol"] = symbol;
+        report["batch"] = last.path.parent_path().filename().string();
+        report["symbol"] = last.symbol;
         log_event(std::move(report));
     }
+    return std::to_string(next);
 }
 
 CaptureLock::CaptureLock(const fs::path& root) {

@@ -101,7 +101,12 @@ struct Experiment {
             auto msg = source;
             msg.record = ++delivery;
             msg.receive_ms = now;
-            if (action == "simulated_snapshot") {
+            if (header.restores(source.record) && source.record < plan.record) {
+                // 仅在注入之前共用独立可信起点，之后不得用对照状态覆盖故障路。
+                receiver = normal;
+                observed = original;
+                observed["record"] = msg.record;
+            } else if (action == "simulated_snapshot") {
                 simulated_snapshot(std::move(msg));
             } else {
                 if (disconnects(action)) {
@@ -145,7 +150,12 @@ struct Experiment {
             old_snapshot.reset();
         }
         if (pending && plan.action == "delay" && due <= msg.receive_ms) release(due);
-        original = process(normal, header.instrument, msg);
+        if (header.restores(msg.record)) {
+            normal = header.recovery->book;
+            original = header.recovery->view;
+            if (original.at("receive_ms") != msg.receive_ms)
+                throw std::runtime_error("checkpoint time mismatch");
+        } else original = process(normal, header.instrument, msg);
         if (msg.record != plan.record) {
             if (plan.action == "late-snapshot" && msg.record < plan.record && msg.type == "snapshot")
                 old_snapshot = msg;
@@ -218,6 +228,13 @@ bool is_fault_action(std::string_view action) {
            action == "reorder" || action == "delay";
 }
 
+FaultDurationOption fault_duration_option(std::string_view action) {
+    if (action == "delay") return {"delay_ms", "--delay-ms", &FaultPlan::delay_ms, 0};
+    if (action == "rate-limit") return {"retry_ms", "--retry-ms", &FaultPlan::retry_ms, 1000};
+    if (action == "timeout") return {"timeout_ms", "--timeout-ms", &FaultPlan::timeout_ms, 1000};
+    return {};
+}
+
 void require_one_symbol(std::string_view symbol) {
     if (symbol.empty() || symbol.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != symbol.npos)
         throw std::invalid_argument("expected one instrument");
@@ -229,8 +246,8 @@ FaultPlan fault_plan(int argc, char** argv) {
         "[--recovery recorded|simulated] [--delay-ms N|--retry-ms N|--timeout-ms N]");
     FaultPlan plan{argv[2], argv[3], argv[4]};
     plan.record = units(argv[5], "1");
-    if (plan.action == "rate-limit") plan.retry_ms = 1000;
-    if (plan.action == "timeout") plan.timeout_ms = 1000;
+    auto option = fault_duration_option(plan.action);
+    if (option.target) plan.*option.target = option.default_ms;
     for (int i = 6; i < argc; ++i) {
         std::string_view key = argv[i];
         if (++i >= argc) throw std::invalid_argument("missing fault option value");
@@ -238,11 +255,9 @@ FaultPlan fault_plan(int argc, char** argv) {
         else if (key == "--to") plan.to = units(argv[i], "1");
         else if (key == "--recovery") plan.recovery = argv[i];
         else if (key == "--seed") plan.seed = units(argv[i], "1");
-        else if (key == "--retry-ms" && plan.action == "rate-limit") plan.retry_ms = units(argv[i], "1");
-        else if (key == "--timeout-ms" && plan.action == "timeout") plan.timeout_ms = units(argv[i], "1");
-        else if (key == "--delay-ms" && plan.action == "delay") {
-            plan.delay_ms = units(argv[i], "1");
-            if (!plan.delay_ms) throw std::invalid_argument("expected positive delay");
+        else if (option.target && key == option.flag) {
+            plan.*option.target = units(argv[i], "1");
+            if (plan.action == "delay" && !plan.delay_ms) throw std::invalid_argument("expected positive delay");
         } else throw std::invalid_argument("invalid fault option");
     }
     if (plan.action == "delay" && !plan.delay_ms)

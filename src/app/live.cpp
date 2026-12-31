@@ -119,7 +119,12 @@ struct Live {
                 std::rethrow_exception(error);
             } catch (const std::exception& exception) {
                 failure = exception.what();
-                transport.io.stop();
+                if (transport.denied) transport.io.stop();
+                else {
+                    lane.event("channel_failed", sequence, {{"reason", failure}});
+                    receive("disconnect", failure);
+                    requesting = false;
+                }
             }
         });
     }
@@ -181,7 +186,19 @@ struct Live {
             }
             if (requested) transport.reserve_snapshot(now);
             try {
-                co_return co_await transport.get(path);
+                auto response = co_await transport.get(path);
+                if (!requested && origin == connection) {
+                    // HTTP 200 也可能缺少该标的。保存原文，只重试这条连接的元数据。
+                    try {
+                        auto instrument = precision(lane.header.instrument.symbol, response);
+                        lane.header.instrument.tick = std::move(instrument.tick);
+                        lane.header.instrument.step = std::move(instrument.step);
+                    } catch (const std::exception&) {
+                        receive("control", std::move(response));
+                        throw;
+                    }
+                }
+                co_return response;
             } catch (const std::exception& exception) {
                 if (transport.denied) throw;
                 if (origin != connection || (requested && requested != round)) break;
@@ -202,9 +219,6 @@ struct Live {
                 if (!metadata.empty()) receive("control", std::move(metadata), 1, origin);
                 co_return;
             }
-            auto instrument = precision(symbol, metadata);
-            lane.header.instrument.tick = instrument.tick;
-            lane.header.instrument.step = instrument.step;
             requesting = false;
             lane.ready = true;
             receive("control", std::move(metadata));
@@ -252,7 +266,6 @@ int live_command(int argc, char** argv) {
         tls.load_verify_file(argv[5]);
     } else tls.set_default_verify_paths();
     Transport transport{io, tls, mock ? argv[4] : ""};
-    auto batch = std::to_string(system_clock::now().time_since_epoch().count());
     for (int i = mock ? 6 : 4; i < argc; ++i) {
         std::string_view key = argv[i];
         auto positive = [&](Number max) {
@@ -295,7 +308,7 @@ int live_command(int argc, char** argv) {
     if (!limits.measure.empty() && (all || limits.stop_at))
         throw std::invalid_argument("measurement requires a single mock feed without an outage");
     CaptureLock lock(argv[2]);
-    preflight(argv[2]);
+    auto batch = preflight(argv[2]);
     std::deque<Live> live;
     std::vector<Lane*> lanes;
     for (auto symbol : {"BTCUSDT", "ETHUSDT", "SOLUSDT"}) {
@@ -306,7 +319,6 @@ int live_command(int argc, char** argv) {
         channel.run(channel.poll());
         if (!all) break;
     }
-    std::signal(SIGPIPE, SIG_IGN);
     net::signal_set signals(io, SIGTERM, SIGINT);
     bool stopping = false;
     auto stop = [&] {

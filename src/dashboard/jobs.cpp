@@ -298,12 +298,11 @@ void Jobs::append_fault(const json::object& input, std::vector<std::string>& arg
                              std::to_string(seed), "--recovery", recovery});
     if (plan.size() == 4) return;
     check(plan.size() == 5);
-    std::string option = action == "delay" ? "delay" : action == "rate-limit" ? "retry" :
-                         action == "timeout" ? "timeout" : "";
-    check(!option.empty());
-    auto value = plan.at(option + "_ms").as_int64();
+    auto option = fault_duration_option(action);
+    check(option.field != nullptr);
+    auto value = plan.at(option.field).as_int64();
     check(value > 0 && value <= std::numeric_limits<Number>::max() - target->receive_ms);
-    args.insert(args.end(), {"--" + option + "-ms", std::to_string(value)});
+    args.insert(args.end(), {option.flag, std::to_string(value)});
 }
 
 json::object Jobs::create(const json::object& input) {

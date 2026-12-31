@@ -47,6 +47,11 @@ if __name__ == "__main__":
                           dict(action="late-snapshot", record=1), dict(action="delay", delay_ms=0),
                           dict(action="duplicate", delay_ms=1), dict(action="rate-limit", retry_ms=-2)):
                 start(plan | patch, 400)
+            # 即使时长本身有效，两个入口都要拒绝其他故障的参数。
+            for action, option in (("delay", "retry"), ("rate-limit", "timeout"), ("timeout", "delay")):
+                start(dict(plan, action=action, recovery="recorded") | {option + "_ms": 15}, 400)
+                error = run("fault", root / "eth", "ETHUSDT", action, "3", "--" + option + "-ms", "15", fail=True)
+                assert "invalid fault option" in error
             assert len(request(port, "/api/jobs")["jobs"]) == 1
             assert initial["datasets"][0]["suggested_record"] == 3
 

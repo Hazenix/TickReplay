@@ -7,10 +7,13 @@
 #include "replay/fault.hpp"
 #include "replay/export.hpp"
 #include <iostream>
+#include <csignal>
 
 int main(int argc, char** argv) {
     using namespace tick;
     Number record = 0;
+    const bool live = argc > 1 && std::string_view(argv[1]) == "live";
+    if (live) std::signal(SIGPIPE, SIG_IGN);
     try {
 #ifdef __linux__
         if (argc >= 5 && std::string_view(argv[argc - 2]) == "--managed-by" &&
@@ -21,7 +24,7 @@ int main(int argc, char** argv) {
 #endif
         if (argc > 1 && std::string_view(argv[1]) == "export") return export_command(argc, argv);
         if (argc > 1 && std::string_view(argv[1]) == "fault") return fault_command(argc, argv);
-        if (argc > 1 && std::string_view(argv[1]) == "live") return live_command(argc, argv);
+        if (live) return live_command(argc, argv);
         if (argc == 4 && std::string_view(argv[1]) == "seek") {
             std::cout << boost::json::serialize(seek_recording(argv[2], units(argv[3], "1"))) << '\n';
             return 0;
@@ -66,6 +69,10 @@ int main(int argc, char** argv) {
         std::cerr << "usage: tickreplay book [SYMBOL [TICK STEP]]\n"
                   << "       tickreplay csv FILE SYMBOL MARKET UTC ms TICK STEP\n";
     } catch (const std::exception& error) {
+        if (live) {
+            log_event({{"event", "live_failed"}, {"reason", error.what()}});
+            return 1;
+        }
         if (record) std::cerr << "record=" << record << " ";
         std::cerr << error.what() << '\n';
     }

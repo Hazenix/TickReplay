@@ -1,6 +1,7 @@
 """本机回环验收独占写锁、启动核查与有界停止。"""
 from live_fixture import Feed, Exchange, frame, delta
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -60,6 +61,52 @@ with tempfile.TemporaryDirectory() as name, Exchange(Path(name), FeedOnce) as ex
     assert any(v["valid"] and v["L"] == 101 and v["warming"] for v in views)
     assert views[-1]["persist_lag_ms"] is not None
     assert startup[-1]["verified"] == views[-1]["record"]
+
+    # 重建旧索引会更新目录 mtime。不同位数的批次按数值选取，时钟回拨后仍须另开新批。
+    archive = Path(name) / "archive"
+    older = archive / "999999999999999999" / "BTCUSDT"
+    newer = archive / "4000000000000000000" / "BTCUSDT"
+    rows = (Path(__file__).resolve().parents[1] / "examples/seven.tsv").read_bytes()
+    for directory in (older, newer):
+        subprocess.run([exe, "record", directory], input=rows, stdout=subprocess.DEVNULL, check=True)
+    last_segment = newer / "1.bin"
+    last_segment.write_bytes(last_segment.read_bytes()[:-2])
+    os.utime(newer, (1, 1))
+    subprocess.run([exe, "reindex", older], check=True)
+    assert older.stat().st_mtime > newer.stat().st_mtime
+    resumed = subprocess.run([exe, "live", archive, *exchange.options, "--duration-ms", "650"],
+                             text=True, capture_output=True, timeout=4, check=True)
+    previous = next(item for item in map(json.loads, resumed.stderr.splitlines()) if item["event"] == "previous_tail")
+    assert previous["batch"] == newer.parent.name and previous["status"] == "damaged", previous
+    assert previous["first_bad"] == 7
+    assert int(json.loads(resumed.stdout.splitlines()[0])["batch"]) > int(newer.parent.name)
+
+    # 日志消费者挂起或退出时，实时盘口和正常封存仍要推进。
+    for blocked_pipe in (True, False):
+        read_fd, write_fd = os.pipe()
+        try:
+            if blocked_pipe:
+                os.set_blocking(write_fd, False)
+                for size in (4096, 1):
+                    try:
+                        while True:
+                            os.write(write_fd, b"x" * size)
+                    except BlockingIOError:
+                        pass
+                os.set_blocking(write_fd, True)
+            else:
+                os.close(read_fd)
+            quiet = subprocess.run([*command, "--duration-ms", "650"], stdout=subprocess.PIPE,
+                                   stderr=write_fd, timeout=4, check=True)
+        finally:
+            os.close(write_fd)
+            if blocked_pipe:
+                os.close(read_fd)
+        views = list(map(json.loads, quiet.stdout.splitlines()))
+        assert any(view["valid"] for view in views) and not views[-1]["connected"]
+        recorded = capture / views[-1]["batch"] / "BTCUSDT"
+        status = json.loads(subprocess.check_output([exe, "inspect", recorded]))
+        assert status["status"] == "complete" and status["verified"] == views[-1]["record"], status
 
     invalid = Path(name) / "regular_file"
     invalid.write_text("original")

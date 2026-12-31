@@ -108,7 +108,7 @@ json::object Lane::view(bool dashboard) {
         missing = disk_drops.load() + (disk_error.empty() ? 0 : std::max<Number>(0, gap_last - gap_first + 1));
     }
     json::object out = saved ? *saved : json::object{{"symbol", header.instrument.symbol},
-        {"batch", header.batch}, {"source", header.source}, {"valid", false}, {"reason", "starting"}};
+        {"batch", header.batch}, {"source", header.source}, {"valid", false}, {"reason", position && !ready ? "metadata_pending" : "starting"}};
     // 终端与健康接口先撤销陈旧报价，即使行情线程还在处理断线前的记录。
     // 回放按原始输入顺序到达断线记录时才失效，不能将此处的覆盖状态写回历史。
     if (!invalid_reason.empty()) {
@@ -279,6 +279,7 @@ bool Lane::space_available(Number record) {
 void Lane::resume(const Message& message, const Message& confirmation) {
     if (confirmation.type != "resume" || message.record <= first_lost) return;
     auto gap_first = first_lost;
+    if (recorder) recorder->seal_prefix(lost_since_ms);
     recorder.emplace(dir, header, message, confirmation.raw, gap_first, lost_since_ms, disk_error);
     verified = recorder->verified();
     {
@@ -315,7 +316,7 @@ void Lane::report_samples() const {
 }
 
 bool Lane::write_batch(bool draining) {
-    if (!ready || (!draining && elapsed_us() < next_disk)) return false;
+    if (!draining && elapsed_us() < next_disk) return false;
     bool worked = false;
     Number position = received, time = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
     try {
@@ -356,7 +357,12 @@ bool Lane::write_batch(bool draining) {
                     pending_result.reset();
                 }
             } else {
-                if (!recorder) recorder.emplace(dir, header.instrument, header.batch, header.source);
+                if (!recorder) {
+                    // 精度由网络线程在 ready 发布前写入。此前只读取不变的标的名。
+                    auto instrument = ready ? header.instrument : Instrument{header.instrument.symbol, "", ""};
+                    recorder.emplace(dir, std::move(instrument), header.batch, header.source);
+                }
+                if (recorder->awaiting_precision() && ready) recorder->set_precision(header.instrument);
                 if (pending_raw) recorder->append(*pending_raw);
                 if (pending_result) recorder->confirm(pending_result->record,
                     pending_result->type == "confirm" ? pending_result->raw : std::string{});
@@ -374,8 +380,8 @@ bool Lane::write_batch(bool draining) {
             confirm_durable();
         }
     } catch (const std::exception& error) {
-        if (recorder) verified = recorder->published();
-        recorder.reset();
+        // 已确认位置可能领先于封存位置。留住旧段，磁盘可写后先核查再接续。
+        if (recorder) verified = recorder->verified();
         pending_raw.reset();
         pending_result.reset();
         failed = true;
@@ -387,13 +393,22 @@ bool Lane::write_batch(bool draining) {
 }
 
 void Lane::finish() {
-    if (!recorder || failed) return;
+    if (!recorder) return;
+    if (!failed) {
+        try {
+            recorder->finish();
+            confirm_durable();
+            return;
+        } catch (const std::exception& error) {
+            verified = recorder->verified();
+            auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+            interrupt(error.what(), verified + 1, now);
+        }
+    }
     try {
-        recorder->finish();
-        confirm_durable();
+        recorder->seal_prefix(lost_since_ms);
     } catch (const std::exception& error) {
-        verified = recorder->published();
-        interrupt(error.what(), verified + 1, duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+        event("recording prefix unsealed", verified, {{"reason", error.what()}});
     }
 }
 
@@ -468,6 +483,7 @@ void run_workers(const std::vector<Lane*>& lanes, const std::function<void()>& r
         if (drained.wait_for(lock, 8s, [&] { return complete; })) return;
         for (auto* lane : lanes)
             lane->event("shutdown_timeout", lane->received, {{"unknown_from", lane->verified + 1}});
+        flush_timeout_events();
         std::_Exit(124);
     });
     market.join();

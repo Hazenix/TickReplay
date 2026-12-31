@@ -8,33 +8,33 @@ const sourceLabel = {mock:'合成行情',synthetic:'合成录制',binance_spot:'
 let mode='live', symbol='', feed, epoch=0, latest, seenAt=0
 const series = new Map()
 
-function observe(v, time) {
-  let h = series.get(v.symbol)
-  if (!h) {
-    h={samples:[], log:[]}
-    series.set(v.symbol,h)
+function observe(view, time) {
+  let symbolHistory = series.get(view.symbol)
+  if (!symbolHistory) {
+    symbolHistory={samples:[], log:[]}
+    series.set(view.symbol,symbolHistory)
   }
-  const prior=h.last
-  const log = (at,label) => h.log.unshift([at,label])
+  const prior=symbolHistory.last
+  const log = (at,label) => symbolHistory.log.unshift([at,label])
   // 实时帧持续携带最近一次录制缺口，只有历史跨断档时才要断开走势。
-  const discontinuity = v.record!==prior?.record && (v.time_reversed || mode!=='live' && v.recording_gap_first)
-  const breakLine = !v.valid || discontinuity || (prior && (prior.sync_round!==v.sync_round ||
-    prior.active_connection!==v.active_connection || prior.gap_count!==v.gap_count))
-  if ((breakLine || v.sample_ms!=null && v.record!==prior?.record) && h.samples.at(-1)) h.samples.push(null)
-  if (prior?.gap_count !== v.gap_count && v.gaps?.length) {
-    const gap=v.gaps.at(-1)
+  const discontinuity = view.record!==prior?.record && (view.time_reversed || mode!=='live' && view.recording_gap_first)
+  const breakLine = !view.valid || discontinuity || (prior && (prior.sync_round!==view.sync_round ||
+    prior.active_connection!==view.active_connection || prior.gap_count!==view.gap_count))
+  if ((breakLine || view.sample_ms!=null && view.record!==prior?.record) && symbolHistory.samples.at(-1)) symbolHistory.samples.push(null)
+  if (prior?.gap_count !== view.gap_count && view.gaps?.length) {
+    const gap=view.gaps.at(-1)
     log(gap.receive_ms,'行情缺口 '+gap.first+'–'+gap.last+' · 最后可信 L '+gap.L)
   }
-  if (!prior || prior.valid!==v.valid || breakLine && v.valid)
-    log(time, v.sample_ms!=null ? '外部快照 · '+v.snapshot_id : v.valid ? '盘口已同步 · L '+v.L : '盘口不可用 · '+(v.reason||'等待快照'))
-  if (prior?.recording!==v.recording && v.recording)
-    log(time,v.recording==='disabled'?'压测时关闭录制':v.recording==='recording'?'录制正常':'录制中断 · '+v.recording_error)
-  if (v.valid && (prior?.version!==v.version || v.sample_ms!=null && v.record!==prior?.record))
-    h.samples.push(v)
-  h.last=v
-  if (h.samples.length>240) h.samples.splice(0,h.samples.length-240)
-  h.log.length=Math.min(h.log.length,40)
-  return h
+  if (!prior || prior.valid!==view.valid || breakLine && view.valid)
+    log(time, view.sample_ms!=null ? '外部快照 · '+view.snapshot_id : view.valid ? '盘口已同步 · L '+view.L : '盘口不可用 · '+(view.reason||'等待快照'))
+  if (prior?.recording!==view.recording && view.recording)
+    log(time,view.recording==='disabled'?'压测时关闭录制':view.recording==='recording'?'录制正常':'录制中断 · '+view.recording_error)
+  if (view.valid && (prior?.version!==view.version || view.sample_ms!=null && view.record!==prior?.record))
+    symbolHistory.samples.push(view)
+  symbolHistory.last=view
+  if (symbolHistory.samples.length>240) symbolHistory.samples.splice(0,symbolHistory.samples.length-240)
+  symbolHistory.log.length=Math.min(symbolHistory.log.length,40)
+  return symbolHistory
 }
 
 function drawDepth(v, sides) {
@@ -84,14 +84,14 @@ function spark(samples,key,color) {
     '" stroke="'+color+'" fill="none" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>'
 }
 
-function renderBook(v,h) {
-  const price=n=>number(scaled(n,v.tick),9)
-  const size=n=>number(scaled(n,v.step),9)
+function renderBook(view,symbolHistory) {
+  const price=n=>number(scaled(n,view.tick),9)
+  const size=n=>number(scaled(n,view.step),9)
   const sides=['bids','asks'].map(key=>{
     let total=0
-    return (v.valid?v[key]||[]:[]).map(([p,q],i)=>{
+    return (view.valid?view[key]||[]:[]).map(([p,q],i)=>{
       total+=q
-      return {price:scaled(p,v.tick),qty:size(q),sum:scaled(total,v.step),index:i+1}
+      return {price:scaled(p,view.tick),qty:size(q),sum:scaled(total,view.step),index:i+1}
     })
   })
   const max=Math.max(1,...sides.flat().map(point=>point.sum))
@@ -101,29 +101,29 @@ function renderBook(v,h) {
       '</span><span>'+number(row.sum,9)+'</span></div>')
     $(i?'asks':'bids').innerHTML=(i?htmlRows.reverse():htmlRows).join('')||'<div class="empty">暂无可信档位</div>'
   })
-  $('mid').innerHTML='<b>'+(v.valid?price(v.mid_price):'—')+'</b><span>中间价 · 价差 '+(v.valid?price(v.spread):'—')+'</span>'
-  $('latest').textContent='最近有效 '+clock(v.last_valid_ms || (v.valid?v.receive_ms:null))+' UTC'
-  $('position').textContent='记录 #'+(v.record??'—')+' · 更新 ID '+(v.L??'—')+' · 轮次 '+(v.sync_round??'—')
-  drawDepth(v,sides)
-  const points=h.samples
+  $('mid').innerHTML='<b>'+(view.valid?price(view.mid_price):'—')+'</b><span>中间价 · 价差 '+(view.valid?price(view.spread):'—')+'</span>'
+  $('latest').textContent='最近有效 '+clock(view.last_valid_ms || (view.valid?view.receive_ms:null))+' UTC'
+  $('position').textContent='记录 #'+(view.record??'—')+' · 更新 ID '+(view.L??'—')+' · 轮次 '+(view.sync_round??'—')
+  drawDepth(view,sides)
+  const points=symbolHistory.samples
   $('features').innerHTML=[
     ['mid_price','中间价','var(--focus)'],['spread','买卖价差','var(--buy)'],
     ['imbalance5','前五档不平衡度','#bd9bff'],['avg_spread_60s','60 秒平均价差','#f7b666']
   ].map(([key,title,color])=>{
-    const value=v.valid?v[key]:null
-    const average=scaled(value,v.tick)
+    const value=view.valid?view[key]:null
+    const average=scaled(value,view.tick)
     const label=value==null?'—':key==='imbalance5'?number(value*100,2)+'%':
       key==='avg_spread_60s'?number(average,average>=0.001?4:9):price(value)
-    const caption=value==null?(key==='avg_spread_60s'&&v.warming?'预热中':'暂无有效值'):key==='imbalance5'?'买卖量占比':'USDT'
+    const caption=value==null?(key==='avg_spread_60s'&&view.warming?'预热中':'暂无有效值'):key==='imbalance5'?'买卖量占比':'USDT'
     const sampleTime=row=>clock(row?.feature_event_ms || row?.sample_ms)
     return '<div class="feature"><div>'+title+'<span>'+caption+'</span></div><b>'+label+'</b>'+
       spark(points,key,color)+'<small>'+sampleTime(points[0])+'<span>'+sampleTime(points.at(-1))+'</span></small></div>'
   }).join('')
-  $('timeline').innerHTML=h.log.map(([at,note])=>'<li><time>'+clock(at)+' UTC</time>'+html(note)+'</li>').join('')
+  $('timeline').innerHTML=symbolHistory.log.map(([at,note])=>'<li><time>'+clock(at)+' UTC</time>'+html(note)+'</li>').join('')
   const errors=[]
-  if (!v.valid) errors.push('盘口已失效，暂停报价 · '+(v.reason||'等待同步'))
-  if (!v.valid && v.unknown) errors.push('录制缺口 #'+v.unknown.join('–')+' · 下一位置 #'+(v.next_valid_record??'未知'))
-  if (v.recording==='interrupted') errors.push('录制中断 · '+v.recording_error+' · 未确认 '+v.recording_missing+' 条')
+  if (!view.valid) errors.push('盘口已失效，暂停报价 · '+(view.reason||'等待同步'))
+  if (!view.valid && view.unknown) errors.push('录制缺口 #'+view.unknown.join('–')+' · 下一位置 #'+(view.next_valid_record??'未知'))
+  if (view.recording==='interrupted') errors.push('录制中断 · '+view.recording_error+' · 未确认 '+view.recording_missing+' 条')
   $('alert').textContent=errors.join('　')
   $('alert').hidden=!errors.length
 }
@@ -241,11 +241,11 @@ function chooseMode(next) {
 for (const button of document.querySelectorAll('[data-mode]'))
   button.onclick=()=>chooseMode(button.dataset.mode)
 
-const segmentLabel={writing:'录制中',waiting:'待确认',complete:'完整',partial:'部分可用',damaged:'校验异常'}
+const segmentLabel={metadata_pending:'等待精度',writing:'录制中',waiting:'待确认',complete:'完整',partial:'部分可用',damaged:'校验异常'}
 function segmentNotes(dataset) {
   return (dataset.segments||[]).map(s => {
     const available=s.available_to==null?'尚未开放':s.available_to===s.last?'':'可读至 #'+s.available_to
-    return (segmentLabel[s.status]||'状态未知')+' #'+s.first+'–'+s.last+(available?' · '+available:'')
+    return (segmentLabel[s.status]||'状态未知')+' #'+s.first+'–'+(s.last??'未知')+(available?' · '+available:'')
   })
 }
 function dataset() {return registry.datasets.find(d=>d.id===$('dataset').value)}

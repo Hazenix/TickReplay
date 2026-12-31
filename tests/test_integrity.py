@@ -105,6 +105,7 @@ if __name__ == "__main__":
         report, = run("inspect", crash)
         assert report["status"] == "unsealed" and report["verified"] == 2, report
         assert report["unknown"] == [3, None] and report["last_valid"] == 2, report
+        assert not report["replayable"] and report["available_to"] is None, report
         assert "missing sealed manifest" in run("replay", crash, fail=True)
         run("reindex", crash, fail=True)
         stale = Path(tmp) / "stale"

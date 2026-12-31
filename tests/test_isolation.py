@@ -28,6 +28,7 @@ def children(parent):
 
 def check_limits(pid):
     assert os.getpriority(os.PRIO_PROCESS, pid) >= 10
+    assert "NoNewPrivs:\t1" in Path(f"/proc/{pid}/status").read_text()
     limit = resource.prlimit(pid, resource.RLIMIT_AS)[0]
     size = int(Path(f"/proc/{pid}/statm").read_text().split()[0])*os.sysconf("SC_PAGE_SIZE")
     assert 0 < limit <= size + 256*1024**2, (limit, size)
@@ -92,4 +93,7 @@ def exercise(root):
 
 
 with TemporaryDirectory() as tmp:
+    if sys.platform == "linux":
+        probe = Path(sys.argv[1]).resolve().with_name("check_offline")
+        subprocess.run([probe], cwd=tmp, check=True)
     exercise(Path(tmp))
